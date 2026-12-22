@@ -15,7 +15,11 @@ import '../services/account_manager.dart';
 import '../services/telegram_service.dart';
 import '../services/youtube_sync.dart';
 import '../services/folder_store.dart';
+import '../services/photos_sync_controller.dart';
+import '../services/photos_sync_store.dart';
+import '../services/shared_album_uploader.dart';
 import 'folder_strip.dart';
+import 'photos_sync_card.dart';
 import 'local_photo_viewer.dart';
 import 'phone_data_bar_buttons.dart';
 import 'reel_player_page.dart';
@@ -26,6 +30,14 @@ class UploadQueuePage extends StatefulWidget {
   final String? accessToken;
   final TelegramService? telegramService;
   final FolderStore? folderStore;
+
+  /// The iCloud Shared Albums Sync controller, when the shell has one.
+  ///
+  /// Optional (and never rendered by the sentinel copy) so this page keeps
+  /// working exactly as before in tests or when the feature is absent. The
+  /// card it feeds only *reports* on the queue — jobs, statuses and retries
+  /// all still come from [scheduler].
+  final PhotosSyncController? photosSync;
 
   /// The infinite-scroll loop mounts a second copy of this page as its end
   /// sentinel. That copy shares the scheduler but must never claim jobs —
@@ -49,6 +61,7 @@ class UploadQueuePage extends StatefulWidget {
     this.accessToken,
     this.telegramService,
     this.folderStore,
+    this.photosSync,
     this.isSentinel = false,
     this.active = true,
   }) : super(key: key);
@@ -701,6 +714,11 @@ class _UploadQueuePageState extends State<UploadQueuePage>
                 _canQueue(v, UploadDestination.youtube) ||
                 _canQueue(v, UploadDestination.telegram))
             .length;
+      case UploadDestination.sharedAlbum:
+        // The default-destination picker only ever offers YouTube, Telegram
+        // or both, so a photos destination cannot be the default. Nothing
+        // from the gallery picker routes here.
+        return 0;
     }
   }
 
@@ -908,6 +926,11 @@ class _UploadQueuePageState extends State<UploadQueuePage>
             destinations: [dest],
             folder: folder,
             clearSelection: clearSelection);
+
+      case UploadDestination.sharedAlbum:
+        // Photos jobs are created by the Photos sync controller through
+        // `addJobs` directly; the gallery picker never sends work there.
+        return 0;
     }
   }
 
@@ -1097,6 +1120,14 @@ class _UploadQueuePageState extends State<UploadQueuePage>
   /// mid-upload (and, at that storage pressure, revoking camera/mic access
   /// app-wide).
   Future<void> _runUpload(UploadJob job) async {
+    // Photos jobs never touch a file: PhotoKit posts the asset by reference,
+    // so there is nothing to export, nothing to hold in `MediaCache` and
+    // nothing for iOS to reclaim mid-upload. Handing it straight to the
+    // adapter also keeps the whole container-hygiene story out of this path.
+    if (job.isSharedAlbumJob) {
+      await _runSharedAlbumPost(job);
+      return;
+    }
     final cache = MediaCache.instance;
     String? held;
     try {
@@ -1146,6 +1177,82 @@ class _UploadQueuePageState extends State<UploadQueuePage>
     }
     // Slot release and the "is there more work" kick belong to
     // `UploadScheduler._drive`, which awaits this future and then does both.
+  }
+
+  /// The one production Shared Album poster. Stateless, so a const instance
+  /// here beats threading another constructor parameter through both the real
+  /// copy of this page and its sentinel twin.
+  static const PhotoKitSharedAlbumPoster _albumPoster =
+      PhotoKitSharedAlbumPoster();
+
+  /// Posts one photos job through the adapter and records the verdict with
+  /// the queue's own `markCompleted` / `markFailed`.
+  ///
+  /// The ledger write below happens **only** after the poster says it
+  /// re-fetched the album and found the asset in it — never on enqueue, never
+  /// on "the request went out". That is the whole of duplicate protection.
+  Future<void> _runSharedAlbumPost(UploadJob job) async {
+    try {
+      if (widget.scheduler.isCancelRequested(job.id)) {
+        throw const UploadCancelled();
+      }
+      final albumId = job.photosAlbumId;
+      if (albumId == null || albumId.isEmpty) {
+        await widget.scheduler.markFailed(
+          job.id,
+          'This job has no destination album. Open Photos Sync Settings and choose one.',
+        );
+        return;
+      }
+
+      final result = await _albumPoster.post(
+        assetId: job.assetId,
+        albumId: albumId,
+      );
+
+      if (result.ok) {
+        PhotosSyncStore.instance.markUploaded(job.assetId, albumId);
+        await widget.scheduler.markCompleted(job.id);
+        return;
+      }
+
+      await widget.scheduler.markFailed(
+        job.id,
+        _photosPostError(job, result),
+      );
+    } on UploadCancelled {
+      // A pause asked this mid-flight. Not a failure: `_drive` puts it back
+      // in `pending` for resume to restart, exactly like every other job.
+      rethrow;
+    } catch (e) {
+      await widget.scheduler.markFailed(job.id, await _friendlyError(e));
+    }
+  }
+
+  /// Turns an adapter verdict into the line under the row. Each code gets a
+  /// sentence that tells the user what to *do*, because "failed" alone is
+  /// what this queue used to show.
+  static String _photosPostError(UploadJob job, SharedAlbumPostResult r) {
+    final album = job.photosAlbumName ?? 'the shared album';
+    switch (r.code) {
+      case 'add_not_allowed':
+        return 'iOS does not allow this app to post into “$album”. '
+            'Reconfigure Photos Sync Settings.';
+      case 'album_not_found':
+      case 'not_a_shared_album':
+        return 'The destination shared album is gone or is no longer a '
+            'shared album. Reconfigure Photos Sync Settings.';
+      case 'asset_not_found':
+        return 'The photo is no longer in the library.';
+      case 'not_authorized':
+        return 'Photos access was revoked. Re-enable it in Settings.';
+      case 'not_verified':
+        return 'Photos accepted the change but the album does not show it '
+            'yet. Retry in a moment — nothing was lost.';
+      default:
+        return 'Shared Album upload failed (${r.code})'
+            '${r.error.isEmpty ? '' : ': ${r.error}'}';
+    }
   }
 
   /// Everything that happens once the file exists: which destination, which
@@ -1909,6 +2016,17 @@ class _UploadQueuePageState extends State<UploadQueuePage>
     final pageFailed = _pageOf(failed, _failedPage);
     final pageCompleted = _pageOf(completed, _completedPage);
 
+    // The photos card lives on this page but is not part of the queue's own
+    // rendering: it reports on photos jobs while Active/Waiting/Failed below
+    // keep rendering them like any other job. The sentinel copy must not
+    // mount it — it would hang a second listener on the controller for a
+    // page nobody is looking at, which is the same reason it adds no
+    // scheduler listener.
+    final photosCard =
+        (widget.photosSync != null && !widget.isSentinel)
+        ? PhotosSyncCard(controller: widget.photosSync!)
+        : null;
+
     return Scaffold(
       backgroundColor: Colors.black,
       extendBodyBehindAppBar: true,
@@ -1941,7 +2059,7 @@ class _UploadQueuePageState extends State<UploadQueuePage>
           ),
         ],
       ),
-      body: all.isEmpty
+      body: all.isEmpty && photosCard == null
           ? Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1971,6 +2089,30 @@ class _UploadQueuePageState extends State<UploadQueuePage>
                 left: 12, right: 12, bottom: 12),
               children: [
                 _storageBanner(),
+                // An empty queue still shows the photos card, so a fresh
+                // install can configure and start a sync before anything has
+                // been uploaded — followed by the same empty hint as above.
+                if (photosCard != null) ...[
+                  photosCard,
+                  const SizedBox(height: 16),
+                ],
+                if (all.isEmpty) ...[
+                  Icon(Icons.cloud_upload_outlined, size: 64, color: Colors.grey[600]),
+                  const SizedBox(height: 16),
+                  Text('Queue is empty', style: TextStyle(color: Colors.grey[400], fontSize: 18)),
+                  const SizedBox(height: 8),
+                  Text('Tap + to select videos', style: TextStyle(color: Colors.grey[600])),
+                  const SizedBox(height: 24),
+                  ElevatedButton.icon(
+                    icon: const Icon(Icons.add),
+                    label: const Text('Local'),
+                    onPressed: () {
+                      _loadGallery();
+                      _setShowPicker(true);
+                    },
+                  ),
+                  const SizedBox(height: 24),
+                ],
                 Container(
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(

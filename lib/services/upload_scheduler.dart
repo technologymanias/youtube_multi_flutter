@@ -10,7 +10,15 @@ import 'upload_cancel.dart';
 
 enum JobStatus { pending, uploading, completed, failed, scheduled }
 
-enum UploadDestination { youtube, telegram, both }
+/// Where a job's copy is going.
+///
+/// `sharedAlbum` was **appended**: both this enum and [JobStatus] persist as
+/// their `index`, so inserting a value in the middle would silently re-point
+/// every job already on disk. Existing predicates stay correct for the new
+/// value — `uploadedToYoutube` and `uploadedToTelegram` are both false for it,
+/// which is what keeps the YouTube day quota, `MasterSync` and the Stats page
+/// filters untouched by photos work.
+enum UploadDestination { youtube, telegram, both, sharedAlbum }
 
 class UploadJob {
   final String id;
@@ -66,6 +74,45 @@ class UploadJob {
   /// a different phone number shows that number's uploads instead.
   String telegramAccountId;
 
+  // --- iCloud Shared Albums Sync payload (photos jobs only) ---------------
+  // Every field appended and null-defaulted, exactly like `autoRequeued` and
+  // `telegramAccountId` were, so an older blob still loads: `fromJson` asks
+  // for each one with `?? ''` and gets the empty string back.
+
+  /// The destination shared album's `PHAssetCollection.localIdentifier`.
+  /// Never hardcoded, never assumed stable — re-resolved before every batch
+  /// so a deleted album becomes one clear error instead of failing jobs.
+  String? photosAlbumId;
+
+  /// The album's title at queue time, for display without a PhotoKit round
+  /// trip on every row.
+  String? photosAlbumName;
+
+  /// The camera model the classification was drawn from. Recorded so the UI
+  /// can show *why* an item went where it went.
+  String? photosCameraModel;
+
+  /// Which batch of the session submitted this job. Lets the Current Batch
+  /// card count its own rows out of the shared queue without a second queue.
+  String? photosBatchId;
+
+  /// The operation this job performs. One value today
+  /// (`shared_album_upload`); carried because the specification asks the
+  /// payload to name it, and a future `unpost`/`resync` would need it.
+  String? photosOperation;
+
+  /// `true` for a video, `false` for a still, `null` for anything queued by a
+  /// build that predates this field. Needed because the classification rules
+  /// and the include-videos switch both act on media type, and the queue row
+  /// must be able to say what it is without a PhotoKit round trip.
+  bool? photosIsVideo;
+
+  /// The asset's creation date, ISO-8601. Carried on the job so the failed
+  /// list can show *when the photo was taken* — the queue has no other place
+  /// to learn it, and asking `photo_manager` per rendered row would mean a
+  /// platform call inside a build.
+  String? photosCreatedAt;
+
   UploadJob({
     required this.id,
     required this.assetId,
@@ -88,6 +135,13 @@ class UploadJob {
     this.destination = UploadDestination.youtube,
     this.folder,
     this.telegramAccountId = '',
+    this.photosAlbumId,
+    this.photosAlbumName,
+    this.photosCameraModel,
+    this.photosBatchId,
+    this.photosOperation,
+    this.photosIsVideo,
+    this.photosCreatedAt,
   });
 
   Map<String, dynamic> toJson() => {
@@ -112,6 +166,13 @@ class UploadJob {
     'destination': destination.index,
     'folder': folder,
     'telegramAccountId': telegramAccountId,
+    'photosAlbumId': photosAlbumId,
+    'photosAlbumName': photosAlbumName,
+    'photosCameraModel': photosCameraModel,
+    'photosBatchId': photosBatchId,
+    'photosOperation': photosOperation,
+    'photosIsVideo': photosIsVideo,
+    'photosCreatedAt': photosCreatedAt,
   };
 
   factory UploadJob.fromJson(Map<String, dynamic> json) => UploadJob(
@@ -138,6 +199,13 @@ class UploadJob {
         : UploadDestination.youtube,
     folder: json['folder'] as String?,
     telegramAccountId: json['telegramAccountId'] as String? ?? '',
+    photosAlbumId: json['photosAlbumId'] as String?,
+    photosAlbumName: json['photosAlbumName'] as String?,
+    photosCameraModel: json['photosCameraModel'] as String?,
+    photosBatchId: json['photosBatchId'] as String?,
+    photosOperation: json['photosOperation'] as String?,
+    photosIsVideo: json['photosIsVideo'] as bool?,
+    photosCreatedAt: json['photosCreatedAt'] as String?,
   );
 
   String get displayName =>
@@ -158,6 +226,12 @@ class UploadJob {
 
   bool get uploadedToYoutube => destination == UploadDestination.youtube || destination == UploadDestination.both;
   bool get uploadedToTelegram => destination == UploadDestination.telegram || destination == UploadDestination.both;
+
+  /// Whether this job posts into an iCloud Shared Album. Its own predicate
+  /// rather than a fold of the two above: a photos job belongs to neither of
+  /// those sides and must never be counted against the YouTube quota or the
+  /// Telegram backlog.
+  bool get isSharedAlbumJob => destination == UploadDestination.sharedAlbum;
 }
 
 /// One destination side's coverage answer, built in a single pass over the
@@ -170,6 +244,16 @@ class UploadJob {
 ///    this set falls through to the media index, which is what lets a
 ///    cleared queue remember that a file went up.
 typedef _SideCoverage = ({Set<String> claimed, Set<String> hasJob});
+
+/// The independent coverage sides a job can sit on.
+///
+/// Deliberately **not** `UploadDestination`: `both` spans two sides, and the
+/// media index only has a verdict for the YouTube and Telegram ones. The
+/// shared-album side is answered from the queue alone — the photos ledger in
+/// `PhotosSyncStore` is what carries its history across a cleared queue, and
+/// mixing it into the media index would give YouTube or Telegram credit for a
+/// photo neither of them received.
+enum _CoverageSide { youtube, telegram, sharedAlbum }
 
 class UploadScheduler extends ChangeNotifier {
   static const int youtubeDailyLimit = 15;
@@ -781,6 +865,33 @@ class UploadScheduler extends ChangeNotifier {
   List<UploadJob> get failedJobs =>
       _jobs.where((j) => j.status == JobStatus.failed).toList();
 
+  /// Every iCloud Shared Album job in the queue, in queue order — the
+  /// queue's own view of this feature. The Sync page's Photos card counts
+  /// from this, so there is exactly one source of truth for "what is queued"
+  /// and no second queue to keep in step.
+  List<UploadJob> get sharedAlbumJobs =>
+      _jobs.where((j) => j.isSharedAlbumJob).toList();
+
+  /// One batch's jobs, for the Current Batch card. A batch is identified by
+  /// the id stamped when it was submitted, which is what lets the card count
+  /// its own rows out of a queue that also holds Telegram and YouTube work.
+  List<UploadJob> sharedAlbumBatch(String batchId) => _jobs
+      .where((j) => j.isSharedAlbumJob && j.photosBatchId == batchId)
+      .toList();
+
+  /// Whether [batchId] still owes anything: `pending` or `uploading` means
+  /// the batch is not done. `failed` and `completed` are both **terminal** —
+  /// a batch must finish with its failures recorded and move on, never wait
+  /// forever for a job that is not going to succeed by itself.
+  bool sharedAlbumBatchUnfinished(String batchId) => _jobs.any(
+    (j) =>
+        j.isSharedAlbumJob &&
+        j.photosBatchId == batchId &&
+        (j.status == JobStatus.pending ||
+            j.status == JobStatus.uploading ||
+            j.status == JobStatus.scheduled),
+  );
+
   Future<void> init() async {
     await load();
   }
@@ -1193,9 +1304,8 @@ class UploadScheduler extends ChangeNotifier {
     // the media index) for each of those assets made the check quadratic in
     // queue size — minutes of frozen UI on a big phone. Same rule, same
     // order, one pass each.
-    final coverage = <bool, _SideCoverage>{
-      for (final forYoutube in _sidesOf(destination))
-        forYoutube: _sideCoverage(forYoutube),
+    final coverage = <_CoverageSide, _SideCoverage>{
+      for (final side in _sidesOf(destination)) side: _sideCoverage(side),
     };
     final accepted = <Map<String, String>>[];
     final seen = <String>{};
@@ -1218,22 +1328,8 @@ class UploadScheduler extends ChangeNotifier {
     }
     if (accepted.isEmpty) return const [];
 
-    if (destination == UploadDestination.telegram) {
-      for (final video in accepted) {
-        final job = UploadJob(
-          id: '${video['assetId']}_${DateTime.now().millisecondsSinceEpoch}_${_jobs.length}',
-          assetId: video['assetId']!,
-          title: video['title']!,
-          filePath: video['filePath'],
-          channelId: channelId,
-          accountEmail: accountEmail,
-          destination: destination,
-          folder: folder,
-        );
-        await _assignUuid(job, index, video);
-        _jobs.add(job);
-      }
-    } else {
+    if (destination == UploadDestination.youtube ||
+        destination == UploadDestination.both) {
       final todayStr = today.toIso8601String().substring(0, 10);
 
       // Count YouTube jobs already assigned to each date for this channel.
@@ -1272,6 +1368,36 @@ class UploadScheduler extends ChangeNotifier {
 
         _jobs.add(job);
       }
+    } else {
+      // Telegram and Shared Albums alike: neither has a daily quota, so
+      // there is no day-slot arithmetic to do — straight to `pending`, where
+      // `pump()` picks them up like any other work. The photos payload is
+      // copied across so the runner knows which album to post into without
+      // consulting the settings again (a mid-run album change must not
+      // re-route a job that is already queued).
+      for (final video in accepted) {
+        final job = UploadJob(
+          id: '${video['assetId']}_${DateTime.now().millisecondsSinceEpoch}_${_jobs.length}',
+          assetId: video['assetId']!,
+          title: video['title']!,
+          filePath: video['filePath'],
+          channelId: channelId,
+          accountEmail: accountEmail,
+          destination: destination,
+          folder: folder,
+          photosAlbumId: video['photosAlbumId'],
+          photosAlbumName: video['photosAlbumName'],
+          photosCameraModel: video['photosCameraModel'],
+          photosBatchId: video['photosBatchId'],
+          photosOperation: video['photosOperation'],
+          photosIsVideo: video.containsKey('photosIsVideo')
+              ? video['photosIsVideo'] == 'true'
+              : null,
+          photosCreatedAt: video['photosCreatedAt'],
+        );
+        await _assignUuid(job, index, video);
+        _jobs.add(job);
+      }
     }
     await _save();
     notifyListeners();
@@ -1301,7 +1427,7 @@ class UploadScheduler extends ChangeNotifier {
   /// The lookup itself is two set hits; everything expensive was done when
   /// [coverage] was built.
   bool _isSpokenFor(
-    Map<bool, _SideCoverage> coverage,
+    Map<_CoverageSide, _SideCoverage> coverage,
     MediaIndex index,
     String assetId,
   ) {
@@ -1309,9 +1435,14 @@ class UploadScheduler extends ChangeNotifier {
       final side = entry.value;
       if (side.claimed.contains(assetId)) return true;
       if (side.hasJob.contains(assetId)) continue;
+      // The media index has no shared-album verdict — its identities carry a
+      // YouTube id and Telegram message ids and nothing else. The photos
+      // side's "already up" answer comes from `PhotosSyncStore`, which the
+      // scanner consults before it ever builds a row.
+      if (entry.key == _CoverageSide.sharedAlbum) continue;
       final identity = index.byAssetId(assetId);
       final uploaded = identity != null &&
-          (entry.key
+          (entry.key == _CoverageSide.youtube
               ? (identity.youtubeVideoId?.isNotEmpty ?? false)
               : identity.telegramMessageIds.isNotEmpty);
       if (uploaded) return true;
@@ -1325,29 +1456,48 @@ class UploadScheduler extends ChangeNotifier {
   /// [UploadScheduler.addJobs] builds this once per side before filtering a
   /// batch, so the per-asset answer costs set lookups instead of a walk —
   /// the two sets are exactly the two clauses [_isSpokenFor] tests.
-  _SideCoverage _sideCoverage(bool forYoutube) {
+  _SideCoverage _sideCoverage(_CoverageSide side) {
     final claimed = <String>{};
     final hasJob = <String>{};
     for (final j in _jobs) {
-      if (forYoutube ? !j.uploadedToYoutube : !j.uploadedToTelegram) continue;
+      if (!_jobOnSide(j, side)) continue;
       hasJob.add(j.assetId);
       if (j.status != JobStatus.completed) {
         claimed.add(j.assetId);
-      } else if (forYoutube ? isOnYoutube(j) : isOnTelegram(j)) {
-        claimed.add(j.assetId);
+        continue;
       }
+      final stillThere = switch (side) {
+        _CoverageSide.youtube => isOnYoutube(j),
+        _CoverageSide.telegram => isOnTelegram(j),
+        // A finished photos job means the poster *verified* the asset is in
+        // the album, so there is nothing to re-check — and nothing that could
+        // put it back in the pool by accident.
+        _CoverageSide.sharedAlbum => true,
+      };
+      if (stillThere) claimed.add(j.assetId);
     }
     return (claimed: claimed, hasJob: hasJob);
   }
 
+  /// Which side of the coverage map [job] belongs to.
+  static bool _jobOnSide(UploadJob j, _CoverageSide side) => switch (side) {
+    _CoverageSide.youtube => j.uploadedToYoutube,
+    _CoverageSide.telegram => j.uploadedToTelegram,
+    _CoverageSide.sharedAlbum => j.isSharedAlbumJob,
+  };
+
   /// The destination sides [destination] puts a file on. `both` reaches
   /// neither caller today (routing splits it into two passes) but is
   /// answered conservatively: covered on either side means covered.
-  static Iterable<bool> _sidesOf(UploadDestination destination) =>
+  static Iterable<_CoverageSide> _sidesOf(UploadDestination destination) =>
       switch (destination) {
-        UploadDestination.youtube => const [true],
-        UploadDestination.telegram => const [false],
-        UploadDestination.both => const [true, false],
+        UploadDestination.youtube => const [_CoverageSide.youtube],
+        UploadDestination.telegram => const [_CoverageSide.telegram],
+        UploadDestination.both => const [
+          _CoverageSide.youtube,
+          _CoverageSide.telegram,
+        ],
+        UploadDestination.sharedAlbum => const [_CoverageSide.sharedAlbum],
       };
 
   /// Stamps [job] with the UUID for its asset.

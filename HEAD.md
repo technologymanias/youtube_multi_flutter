@@ -3,16 +3,20 @@
 > Living status document. Updated at the end of every phase of work.
 > Legend: ✅ done · 🔧 in progress · ⏳ pending · ❌ blocked · 🗑 removed
 
-**Last updated:** 2026-11-29 — live queue: a slot now frees its exported
-copy the moment it ends, *before* the next job is claimed, and a missing file
-tells a revoked Photos permission apart from an iOS storage purge.
-`flutter analyze` clean (7 pre-existing issues), **146/146 tests pass**.
+**Last updated:** 2026-12-22 — **iCloud Shared Albums Sync** built end to end
+(Phases 1–10): scanner, batch controller, queue integration, settings screen,
+Sync-page card, native PhotoKit channel and the on-device probe page.
+`flutter analyze` clean (7 pre-existing issues), **191/191 tests pass**,
+`flutter build ios --no-codesign` succeeds (native code compiles and links).
+⏳ still blocked on an attached iPhone: whether iOS really lets a third-party
+app post into a shared album (probe steps 1–4).
 
 ---
 
 ## Current work
 
-Nothing in flight. Next candidates are listed under [Backlog](#backlog).
+**iCloud Shared Albums Sync** — implemented, tested, compiled; awaiting the
+on-device probe verdict (see [the feature section](#icloud-shared-albums-sync)).
 
 | Phase | Feature | State |
 |---|---|---|
@@ -24,6 +28,16 @@ Nothing in flight. Next candidates are listed under [Backlog](#backlog).
 | 5 | Backfill review screen | ✅ |
 | 6 | Apply backfill (quota warning + resumable checkpoint) | ✅ |
 | 7 | Tests, `flutter analyze`, final HEAD update | ✅ |
+| P1 | Photos Sync — API/SDK investigation (iOS 26.1 headers) | ✅ |
+| P2 | Photos Sync — on-device feasibility probe (`SharedAlbumPocPage`) | ⏳ needs an iPhone |
+| P3 | Photos Sync — native channel `SharedAlbumSync.swift` | ✅ compiles |
+| P4 | Photos Sync — services (settings, store, scanner, controller, poster) | ✅ |
+| P5 | Photos Sync — queue integration (`UploadDestination.sharedAlbum`) | ✅ |
+| P6 | Photos Sync — UI (settings page, Sync-page card) | ✅ |
+| P7 | Photos Sync — `main.dart` wiring + drawer entry | ✅ |
+| P8 | Photos Sync — POC/probe screen | ✅ built, ⏳ unrun |
+| P9 | Tests (`photos_sync_test.dart`, 36 cases) | ✅ |
+| P10 | `flutter build ios`, `HEAD.md`, commit | ✅ (commit pending) |
 
 ---
 
@@ -215,6 +229,80 @@ with no copy, so the sweep finds no folders and does nothing.
 - ✅ Gallery scan oldest-first, dedupe by `assetId`, unique-title dedupe (`#2`, `#3`)
 - ✅ Stats dashboard with week/month/year charts and recent/history lists
 
+### iCloud Shared Albums Sync (new)
+
+Scans the Photos library, classifies each item by camera model and posts it
+into one of two configured **iCloud Shared Albums** — reusing the one existing
+queue. There is no second queue, no second retry path, no second database.
+
+**Batch flow** (`PhotosSyncController`):
+
+```
+Start → fetch oldest N (default 20) → classify → enqueue → wait for terminal
+      states (completed OR failed) → next batch → … → library exhausted
+```
+
+| Rule | Where |
+|---|---|
+| One enqueue API, one status lifecycle, one retry, one persistence blob | `UploadScheduler.addJobs` / `_runUpload` |
+| Photos jobs go **straight to `pending`** — no YouTube day scheduling | `upload_scheduler.dart` plain-pending branch |
+| Dispatch is a branch at the top of `_runUpload`; **no file export** (PhotoKit posts by asset reference) | `upload_queue_page.dart` `_runSharedAlbumPost` |
+| Coverage is **per side** (`youtube` / `telegram` / `sharedAlbum`), so a photos job never blocks the same asset going elsewhere | `upload_scheduler.dart` `_CoverageSide` |
+| Duplicate protection keyed on `PHAsset.localIdentifier`, **destination-aware**; the ledger is written only after the poster *verified* the post | `PhotosSyncStore.markUploaded` |
+| Changing an album selection never re-uploads — only the explicit **resync** action clears the ledger | `PhotosSyncStore.clearLedger` |
+| Classification: model contains `iPhone` (case-insensitive) → iPhone; non-empty model otherwise → Others; **missing model → Unclassified**, never auto-routed | `PhotosLibraryScanner.classifyCameraModel` |
+| One `DurableStore` blob `photos_sync_v1` holds ledger + classifications + unclassified shelf + cursor + session/history; settings live in `SharedPreferences` under `photos_sync_` | `photos_sync_store.dart`, `photos_sync_settings.dart` |
+| Pause = stop new batches only; Stop = confirm, preserve all work; recovery across restart/background; **no continuous background polling** | controller `pause`/`stop` |
+| `countEligible()` returns the **raw library total** (240/5000), never `total − uploaded` | `photos_scanner.dart` |
+| Batch id stamped on a row (`photos-$n`) is byte-identical to the id the controller looks jobs up with — a mismatch reads as "batch finished" and would walk the whole library in one go | `ScannedItem.toQueueRow` ↔ `UploadScheduler.sharedAlbumBatch` |
+
+**Settings** — drawer → *Photos Sync Settings*: iPhone/Others album pickers
+(with validation), batch size (10/20/30/50/100, default 20, applies to the
+*next* batch) and 7 toggles (auto sync, auto-continue, oldest-first, include
+photos, include videos, skip previously uploaded, retry failed).
+
+**Sync page card** (in `UploadQueuePage`, mounted only when a controller is
+present and never by the sentinel copy): main card (status, albums, batch
+size, Start/Pause/Resume/Stop/Retry Failed), Overall Progress
+(eligible/uploaded/remaining/failed/skipped/unclassified + bar), Current
+Batch, Destination Statistics, Queue Status (reused), Sync History, and the
+Unclassified section with per-item iPhone/Others assignment.
+
+**Native side** — `ios/Runner/SharedAlbumSync.swift` on
+`com.harlogs.youtubemulti/shared_album_sync`: `listSharedAlbums`,
+`checkAlbum`, `postAsset` + `verifyPosted`, `cameraInfo` (two-stage:
+offline first, network allowed only on a miss). Registered in
+`AppDelegate.swift` through `registrar(forPlugin:)` (the app delegate is a
+*registry*, not a registrar). `photo_manager` exposes **no EXIF**, which is
+why make/model needs this native reader.
+
+**API feasibility — what the headers say vs. what is proven**
+
+| Claim | Status |
+|---|---|
+| `fetchAssetCollections(with: .album, subtype: .albumCloudShared)` enumerates shared albums | header-verified |
+| `PHCollection.canPerform(.addContent)` is Apple's runtime answer to "may I add?" | header-verified, **not yet run** |
+| `PHAssetCollectionChangeRequest(for:)` is nullable and *raises* for a refusing collection | header-verified |
+| A third-party app can actually **post** into a shared album | ❗ **unproven** — probe page exists for exactly this |
+
+**Known iOS restrictions / risks**
+
+1. **The whole feature hinges on the probe.** If iOS refuses the change,
+   only `PhotoKitSharedAlbumPoster` and the Swift `postAsset` get replaced;
+   nothing above that seam changes.
+2. iOS 13 deployment target: `PHPhotoLibrary.authorizationStatus(for:)` and
+   `.limited` are iOS 14+, so `readWriteGranted()` is availability-gated.
+3. No private APIs anywhere; no faked success — `verifyPosted` re-fetches the
+   album and only then reports `posted`.
+4. Never a full-library enqueue: one fixed-size page window at a time
+   (`scanPageSize = 50`, `maxPagesPerBatch = 40`).
+5. No hard-coded album ids: both are picked in settings and re-resolved
+   (`checkAlbum`) before every run, so a deleted album surfaces as one clear
+   "reconfigure" error instead of a stream of failures.
+6. Unclassified items are shelved (cap 2000) and never auto-routed; a
+   *transient* metadata read failure is left undecided so a later pass can
+   retry, only a genuine gap is remembered.
+
 ### UUID identity system (new)
 - ✅ `uuid: ^4.6.0` declared in `pubspec.yaml`
 - ✅ `lib/services/media_index.dart` — UUID registry keyed by assetId /
@@ -232,12 +320,14 @@ with no copy, so the sweep finds no folders and does nothing.
   browser local badge, `resolveLocalAssetId`, Telegram caption check)
 
 ### Quality
-- ✅ 9 test files: `upload_scheduler` (52), `media_index` (20),
+- ✅ 10 test files: `upload_scheduler` (52), `media_index` (20),
   `folder_store` (15), `uuid_backfill` (14), `master_sync` (13),
   `media_cache` (16), `durable_store` (9), `telegram_pool` (4),
-  `youtube_sync` (3)
-- ✅ 146/146 tests pass (`flutter test`)
+  `youtube_sync` (3), `photos_sync` (36)
+- ✅ 191/191 tests pass (`flutter test`)
 - ✅ `flutter analyze` — only the 7 issues that predate this work
+- ✅ `flutter build ios --no-codesign` — Runner.app builds (32.2 MB), so
+  `SharedAlbumSync.swift` and the `project.pbxproj` entries compile and link
 - ⚠️ `analysis_options.yaml` includes `package:flutter_lints/flutter.yaml`,
   which does not resolve (package not in `dev_dependencies`) — so no lints
   are actually enforced. Add `flutter_lints` to fix.
@@ -281,6 +371,30 @@ photo_manager (device gallery)
 | `test/uuid_backfill_test.dart` | 15 tests |
 | `HEAD.md` | This document |
 
+### New files added by the iCloud Shared Albums Sync work
+
+| File | Role |
+|---|---|
+| `lib/services/shared_album_uploader.dart` | `SharedAlbumPoster` seam + `PhotoKitSharedAlbumPoster` + `CameraMetadata` |
+| `lib/services/photos_sync_settings.dart` | `SharedPreferences` settings (`photos_sync_`), defaults, validation |
+| `lib/services/photos_sync_store.dart` | One blob `photos_sync_v1`: ledger, classifications, shelf, cursor, session, history, skipped |
+| `lib/services/photos_scanner.dart` | Incremental oldest-first walk, classification rule, `toQueueRow` |
+| `lib/services/photos_sync_controller.dart` | Batch engine (producer) + progress/destination/batch stats |
+| `lib/pages/photos_sync_settings_page.dart` | Album pickers, batch size, the 7 toggles |
+| `lib/pages/photos_sync_card.dart` | The Sync-page card (all sections incl. Unclassified) |
+| `lib/pages/shared_album_poc_page.dart` | On-device probe, steps 1–4 |
+| `ios/Runner/SharedAlbumSync.swift` | Method channel: albums, check, post+verify, camera metadata |
+| `test/photos_sync_test.dart` | 36 tests: classification, queue round trip, dedup, ledger, batch engine |
+
+**Modified:** `lib/services/upload_scheduler.dart` (enum value appended —
+indexes are persisted, so `sharedAlbum` had to be last — plus 7 `photos*`
+fields on `UploadJob`, `_CoverageSide`, and the `sharedAlbumJobs` /
+`sharedAlbumBatch` / `sharedAlbumBatchUnfinished` getters),
+`lib/pages/upload_queue_page.dart` (runner dispatch, `photosSync` param,
+card insertion, exhaustive-switch arms), `lib/main.dart` (services, lifecycle,
+drawer entry, both `UploadQueuePage` copies), `ios/Runner/AppDelegate.swift`
+and `ios/Runner.xcodeproj/project.pbxproj` (4 entries).
+
 ### Storage key reference
 
 | Key | Store | Owner | Contents |
@@ -292,6 +406,9 @@ photo_manager (device gallery)
 | `media_index_v1_mirror` | prefs | `media_index.dart` via `durable_store.dart` | newest-wins twin of `media_index_v1` |
 | `uuid_backfill_done` | secure | `uuid_backfill_service.dart` | checkpoint of already-rewritten remote ids |
 | `media_folders_v1` | prefs | `folder_store.dart:101` | folders + membership |
+| `photos_sync_v1` | secure | `photos_sync_store.dart` | photos ledger (asset → album), manual classifications, unclassified shelf, cursor, session snapshot, history, skipped count |
+| `photos_sync_v1_mirror` | prefs | `photos_sync_store.dart` via `durable_store.dart` | newest-wins twin of `photos_sync_v1` |
+| `photos_sync_*` | prefs | `photos_sync_settings.dart` | batch size, album ids/names, the 7 toggles |
 | `selected_channel_id` | prefs | `account_manager.dart:31` | YouTube channel |
 | `master_sync_enabled` / `master_sync_target_*` | prefs | `master_sync.dart:84,88` | sync toggles |
 | `telegram_auth_session`, `telegram_session_dc` | secure | `telegram_service.dart:14,20` | MTProto session |
@@ -342,6 +459,11 @@ photo_manager (device gallery)
 
 ## Backlog — not started
 
+- [ ] **Run the Photos Sync probe on a device** (`SharedAlbumPocPage`, steps
+      1–4) and report the `postAsset` verdict — the single unknown this whole
+      feature rests on. Attach an iPhone (`flutter devices` currently finds
+      none; last known device `C3674EA5-8E3C-5963-9589-030514B2C520`).
+- [ ] Commit the iCloud Shared Albums Sync work (currently uncommitted).
 - [ ] `TelegramService._uploadToSavedMessages` still does
       `file.readAsBytes()`, so each Telegram upload holds its **whole file**
       in RAM — with `maxConcurrentUploads` at 5 that is five videos' worth of
@@ -364,6 +486,55 @@ photo_manager (device gallery)
 
 ## Changelog
 
+- **2026-12-22** iCloud Shared Albums Sync (Phases 1–10) — a second
+  destination for the *same* queue: the Photos library is walked oldest-first
+  one 50-item page at a time, each item is classified by camera model
+  (`iPhone` → iPhone album, any other non-empty model → Others, no model →
+  the Unclassified shelf for a manual decision), and batches of 20 (configurable
+  10/20/30/50/100) are handed to `UploadScheduler.addJobs` as ordinary
+  `pending` jobs under a new **appended** `UploadDestination.sharedAlbum`
+  index — no YouTube day scheduling, no file export, per-side coverage so a
+  photos job never blocks Telegram/YouTube for the same asset. The controller
+  waits for every job in a batch to reach a terminal state (completed **or**
+  failed) before opening the next, never a second queue/retry/scheduler.
+  Duplicate protection is keyed on `PHAsset.localIdentifier` and is
+  destination-aware; the ledger in `photos_sync_v1` is written **only** after
+  the poster re-fetched the album and found the asset — never on an unverified
+  success — and only an explicit resync clears it (changing albums alone never
+  re-uploads). New `SharedAlbumSync.swift` on
+  `com.harlogs.youtubemulti/shared_album_sync` supplies `listSharedAlbums`,
+  `checkAlbum`, `postAsset` + `verifyPosted` and a two-stage `cameraInfo`
+  (ImageIO for stills, `AVAsset` for video; offline first, network only on a
+  miss) because `photo_manager` has no EXIF API. UI: a **Photos Sync
+  Settings** drawer screen (album pickers with validation, batch size, 7
+  toggles) and a card on the Status page with Overall Progress
+  (eligible/uploaded/remaining/failed/skipped/unclassified), Current Batch,
+  Destination Statistics, Queue Status, Sync History and per-item iPhone/Others
+  assignment for unclassified media. Pause stops new batches only; Stop is a
+  confirm-and-preserve; the cursor, session and ledger survive a restart and
+  are re-walked from the top on a later Start (the ledger short-circuits every
+  decided item, so a re-walk costs page fetches, not metadata reads).
+  Three logic defects were found by the new tests and fixed while building:
+  `countEligible()` now returns the raw library total (it subtracted the
+  ledger, which made Overall Progress climb twice as fast as reality), the
+  queue listener now settles a finished batch and notifies **regardless of
+  run state** (jobs queued before a Stop keep running and must still reach
+  the ledger) while only *advancing* when running, and `skipped` is now a
+  real persisted count (queue refusals + Skip presses) instead of a hard-coded
+  0. A fourth, subtler one: the row stamped `photosBatchId: '1'` while the
+  controller looked up `'photos-1'`, which is indistinguishable from "batch
+  finished" and would have walked the entire library in a single window — the
+  stamp now matches the id byte for byte. Native build fixed through
+  `FlutterPlugin` conformance, `registrar(forPlugin:)` (the app delegate is a
+  registry, not a registrar), iOS 14 availability gating for a 13.0 target,
+  `canPerform(_:)`, `PHContentEditingInputRequestOptions`, a proper
+  `CGImageSourceCreateWithURL` → `CopyPropertiesAtIndex` pair and the
+  `AVMetadataIdentifier.*` renames. Tests: `test/photos_sync_test.dart` (36)
+  → **191 passing**; `flutter analyze` unchanged at the 7 pre-existing
+  issues; `flutter build ios --no-codesign` ✓.
+  **Still unproven on device:** whether iOS lets a third-party app post into a
+  shared album at all — `SharedAlbumPocPage` exists to answer that, and no
+  iPhone is currently attached.
 - **2026-11-29** Live queue — *N in flight, free on completion, next one in*.
   The container filling to 2.14 GB had a second, slower face: a copy was
   only reclaimed **10 minutes** after its upload ended, and only when the

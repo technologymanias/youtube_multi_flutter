@@ -18,6 +18,15 @@ import UIKit
     // before any plugin or upload code can query the app state.
     KeepAliveInstallStateSwizzle()
 
+    // iCloud Shared Albums Sync: the method channel that lists shared albums,
+    // posts one asset into one and reads camera make/model. Registered before
+    // the plugins so Dart finds a live channel as soon as it can ask.
+    // `FlutterAppDelegate` is a plugin *registry*, not a registrar — the
+    // registrar for this key is what actually carries the channel.
+    if let registrar = registrar(forPlugin: "SharedAlbumSync") {
+      SharedAlbumSync.register(with: registrar)
+    }
+
     GeneratedPluginRegistrant.register(with: self)
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }

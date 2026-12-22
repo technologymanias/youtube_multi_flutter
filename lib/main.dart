@@ -13,8 +13,14 @@ import 'services/folder_store.dart';
 import 'services/media_index.dart';
 import 'services/media_cache.dart';
 import 'services/master_sync.dart';
+import 'services/photos_sync_controller.dart';
+import 'services/photos_sync_settings.dart';
+import 'services/photos_sync_store.dart';
+import 'services/photos_scanner.dart';
+import 'services/shared_album_uploader.dart';
 import 'MultiVideoPickerUploadPage.dart';
 import 'pages/upload_queue_page.dart';
+import 'pages/photos_sync_settings_page.dart';
 import 'pages/uuid_backfill_page.dart';
 import 'pages/youtube_browser_page.dart';
 import 'pages/stats_page.dart';
@@ -81,6 +87,13 @@ class _MainShellState extends State<MainShell> {
   late final TelegramService _telegramService;
   late final FolderStore _folderStore;
   late final MasterSync _masterSync;
+
+  // iCloud Shared Albums Sync. The store is the app-wide singleton (the
+  // queue's runner writes its ledger from inside the upload path); the
+  // settings, scanner and controller are shell-owned like every other
+  // service here, and the controller is what the Status page's card drives.
+  late final PhotosSyncSettings _photosSettings;
+  late final PhotosSyncController _photosController;
   bool _initialized = false;
   final PageController _pageCtrl = PageController();
 
@@ -92,6 +105,18 @@ class _MainShellState extends State<MainShell> {
     _telegramService = TelegramService(apiId: telegramApiId, apiHash: telegramApiHash);
     _folderStore = FolderStore();
     _masterSync = MasterSync(scheduler: _scheduler, accounts: _accountManager);
+    _photosSettings = PhotosSyncSettings();
+    _photosController = PhotosSyncController(
+      settings: _photosSettings,
+      store: PhotosSyncStore.instance,
+      scheduler: _scheduler,
+      poster: const PhotoKitSharedAlbumPoster(),
+      scanner: PhotosLibraryScanner(
+        settings: _photosSettings,
+        store: PhotosSyncStore.instance,
+        reader: const PhotoKitSharedAlbumPoster(),
+      ),
+    );
     _init();
   }
 
@@ -114,6 +139,16 @@ class _MainShellState extends State<MainShell> {
     try {
       await _masterSync.init();
     } catch (_) {}
+    // Photos Sync state is read-only at startup: settings first (the
+    // scanner and controller both read them), then the ledger/session blob.
+    // Neither failure may block the app — the defaults are the documented
+    // defaults, and a queue with no photos history simply starts at zero.
+    try {
+      await _photosSettings.load();
+    } catch (_) {}
+    try {
+      await PhotosSyncStore.instance.load();
+    } catch (_) {}
     // The signed-in Telegram number scopes the statistics, and it is known
     // from storage before the Telegram page is ever opened. Uploads from
     // before the app recorded an account join whichever number is signed in
@@ -134,6 +169,7 @@ class _MainShellState extends State<MainShell> {
     _scheduler.addListener(_onSchedulerChanged);
     _folderStore.addListener(_onFoldersChanged);
     _telegramService.addListener(_onTelegramChanged);
+    _photosController.addListener(_onPhotosChanged);
     // Set before the first listener fires, so a queue that starts pumping
     // during init already has the right number of connections waiting.
     _telegramService.setUploadPoolSize(_scheduler.concurrentUploads);
@@ -166,14 +202,27 @@ class _MainShellState extends State<MainShell> {
     if (mounted) setState(() {});
   }
 
+  /// The photos card listens for itself; the shell only needs to rebuild
+  /// when something it *displays* changed — today nothing in the drawer
+  /// does, so this is deliberately a no-op beyond the rebuild guard, kept
+  /// as the hook a future drawer counter would use.
+  void _onPhotosChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
     _accountManager.removeListener(_onAccountChanged);
     _scheduler.removeListener(_onSchedulerChanged);
     _folderStore.removeListener(_onFoldersChanged);
     _telegramService.removeListener(_onTelegramChanged);
+    _photosController.removeListener(_onPhotosChanged);
     // Master sync's periodic timer must stop before the scheduler it feeds.
     _masterSync.dispose();
+    // The controller only unhooked itself from the scheduler and settings;
+    // the store is app-global and outlives the shell.
+    _photosController.dispose();
+    _photosSettings.dispose();
     _scheduler.dispose();
     _telegramService.dispose();
     _folderStore.dispose();
@@ -338,6 +387,7 @@ class _MainShellState extends State<MainShell> {
         accessToken: _accountManager.accessToken,
         telegramService: _telegramService,
         folderStore: _folderStore,
+        photosSync: _photosController,
         // The queue's gallery walk waits for the tab to really show;
         // pumping uploads does not (see UploadQueuePage.active).
         active: _activePage == 1,
@@ -380,6 +430,7 @@ class _MainShellState extends State<MainShell> {
           accessToken: w.accessToken,
           telegramService: w.telegramService,
           folderStore: w.folderStore,
+          photosSync: w.photosSync,
           isSentinel: true,
           // A stand-in only exists to catch a swipe and bounce back to the
           // real page; it must never be the copy that loads the gallery or
@@ -533,6 +584,34 @@ class _MainShellState extends State<MainShell> {
                   await MediaCache.instance.sweep(minAge: Duration.zero);
                   if (mounted) setState(() {});
                 },
+              );
+            },
+          ),
+
+          // iCloud Shared Albums Sync configuration. Pushed like the UUID
+          // back-fill rather than being a tab: it is a one-off settings
+          // screen, not a place anyone lives.
+          ListTile(
+            leading: const Icon(Icons.photo_library),
+            title: const Text('Photos Sync Settings'),
+            subtitle: Text(
+              _photosSettings.destinationsReady
+                  ? 'iPhone: ${_photosSettings.iphoneAlbumName} · Others: '
+                        '${_photosSettings.othersAlbumName}'
+                  : 'Choose both shared albums',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: Colors.grey[400], fontSize: 12),
+            ),
+            onTap: () {
+              Navigator.pop(context);
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => PhotosSyncSettingsPage(
+                    settings: _photosSettings,
+                    store: PhotosSyncStore.instance,
+                  ),
+                ),
               );
             },
           ),
