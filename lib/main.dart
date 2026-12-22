@@ -11,7 +11,9 @@ import 'services/background_service.dart';
 import 'services/telegram_service.dart';
 import 'services/folder_store.dart';
 import 'services/media_index.dart';
+import 'services/media_cache.dart';
 import 'services/master_sync.dart';
+import 'MultiVideoPickerUploadPage.dart';
 import 'pages/upload_queue_page.dart';
 import 'pages/uuid_backfill_page.dart';
 import 'pages/youtube_browser_page.dart';
@@ -122,10 +124,19 @@ class _MainShellState extends State<MainShell> {
       if (tgKey != null) _scheduler.attributeLegacyTelegramJobs(tgKey);
     } catch (_) {}
     // Telegram session restore is handled by TelegramPage's _checkAuth()
+    // Reclaim gallery copies photo_manager exported into the app's tmp by
+    // earlier runs. Only files with no holder and older than
+    // `MediaCache.minAge` go, so nothing an upload or a viewer is using can
+    // be touched — this is what hands back the 2.13 GB a single overnight
+    // backup left in `tmp/flutter-images`.
+    unawaited(MediaCache.instance.sweep());
     _accountManager.addListener(_onAccountChanged);
     _scheduler.addListener(_onSchedulerChanged);
     _folderStore.addListener(_onFoldersChanged);
     _telegramService.addListener(_onTelegramChanged);
+    // Set before the first listener fires, so a queue that starts pumping
+    // during init already has the right number of connections waiting.
+    _telegramService.setUploadPoolSize(_scheduler.concurrentUploads);
     if (mounted) setState(() => _initialized = true);
   }
 
@@ -134,6 +145,9 @@ class _MainShellState extends State<MainShell> {
   }
 
   void _onSchedulerChanged() {
+    // The drawer's concurrency pick is how many Telegram sockets exist, so
+    // the pool follows it rather than keeping its own idea of the number.
+    _telegramService.setUploadPoolSize(_scheduler.concurrentUploads);
     if (mounted) setState(() {});
   }
 
@@ -302,7 +316,19 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  int get _pageCount => 4;
+  static const int _pageCount = 4;
+
+  /// Which real page is under the user's thumb.
+  ///
+  /// The PageView's two end slots are stand-ins — slot 0 for Home (which
+  /// lives at [_pageCount]) and the last slot for the queue at 1 — so this
+  /// tracks the *real* page, remapping a stand-in to the page it loops
+  /// back to. Pages read it to decide when their first expensive load may
+  /// run: the shell builds every neighbor within scroll-cache range, so
+  /// construction alone must not start one, and a stand-in must never be
+  /// the copy that does. Starts at Home because the controller starts on
+  /// slot 0, Home's own stand-in.
+  int _activePage = _pageCount;
 
   Widget _buildMainApp() {
     final realPages = <Widget>[
@@ -312,17 +338,22 @@ class _MainShellState extends State<MainShell> {
         accessToken: _accountManager.accessToken,
         telegramService: _telegramService,
         folderStore: _folderStore,
+        // The queue's gallery walk waits for the tab to really show;
+        // pumping uploads does not (see UploadQueuePage.active).
+        active: _activePage == 1,
       ),
       YoutubeBrowserPage(
         accountManager: _accountManager,
         localVideoTitles: _buildLocalTitles(),
         resolveLocalAssetId: _resolveLocalAssetId,
         folderStore: _folderStore,
+        active: _activePage == 2,
       ),
       TelegramPage(
         service: _telegramService,
         localTitles: _buildLocalTitles(),
         folderStore: _folderStore,
+        active: _activePage == 3,
       ),
       StatsPage(
         scheduler: _scheduler,
@@ -350,6 +381,10 @@ class _MainShellState extends State<MainShell> {
           telegramService: w.telegramService,
           folderStore: w.folderStore,
           isSentinel: true,
+          // A stand-in only exists to catch a swipe and bounce back to the
+          // real page; it must never be the copy that loads the gallery or
+          // hangs listeners off the services.
+          active: false,
         );
       }
       return w;
@@ -367,6 +402,11 @@ class _MainShellState extends State<MainShell> {
         controller: _pageCtrl,
         children: pages,
         onPageChanged: (i) {
+          // Stand-ins are remapped to the pages they loop back to before
+          // anything else runs, so flipping the flag lands on the real
+          // page in the same frame the stand-in appears.
+          final real = i == 0 ? _pageCount : (i == _pageCount + 1 ? 1 : i);
+          if (real != _activePage) setState(() => _activePage = real);
           if (i == 0) {
             _pageCtrl.jumpToPage(_pageCount);
           } else if (i == _pageCount + 1) {
@@ -448,6 +488,19 @@ class _MainShellState extends State<MainShell> {
             },
           ),
 
+          // Concurrent uploads — how many files may be in flight at once.
+          ListTile(
+            leading: const Icon(Icons.speed),
+            title: const Text('Concurrent Uploads'),
+            subtitle: Text(
+              _scheduler.concurrentUploads == 1
+                  ? '1 at a time (serial)'
+                  : '${_scheduler.concurrentUploads} at a time',
+              style: TextStyle(color: Colors.grey[400], fontSize: 12),
+            ),
+            onTap: () => _showConcurrencyPicker(),
+          ),
+
           ListTile(
             leading: const Icon(Icons.folder_copy),
             title: const Text('Folder backup'),
@@ -456,6 +509,32 @@ class _MainShellState extends State<MainShell> {
               style: TextStyle(color: Colors.grey[400], fontSize: 12),
             ),
             onTap: () => showFolderBackupDialog(context, _folderStore),
+          ),
+
+          // Every `AssetEntity.file` is a copy photo_manager writes into the
+          // app's own tmp and never removes. They are swept on their own
+          // (startup + every heartbeat); this row is the number, and the
+          // manual way to take them back at once.
+          FutureBuilder<int>(
+            future: MediaCache.instance.usage(),
+            builder: (_, snap) {
+              final bytes = snap.data;
+              return ListTile(
+                leading: const Icon(Icons.cleaning_services),
+                title: const Text('Cached media'),
+                subtitle: Text(
+                  bytes == null
+                      ? 'Measuring…'
+                      : '${(bytes / 1e6).toStringAsFixed(1)} MB of gallery '
+                          'copies in tmp — cleaned automatically',
+                  style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                ),
+                onTap: () async {
+                  await MediaCache.instance.sweep(minAge: Duration.zero);
+                  if (mounted) setState(() {});
+                },
+              );
+            },
           ),
 
           // UUID back-fill for uploads that predate the UUID work.
@@ -474,6 +553,33 @@ class _MainShellState extends State<MainShell> {
                     scheduler: _scheduler,
                     accountManager: _accountManager,
                     telegramService: _telegramService,
+                  ),
+                ),
+              );
+            },
+          ),
+
+          // Library: multi-pick grid that queues through the same scheduler,
+          // so its picks get a UUID tag on the title like every other upload.
+          ListTile(
+            leading: const Icon(Icons.video_library),
+            title: const Text('Library'),
+            subtitle: Text(
+              'Multi-pick upload',
+              style: TextStyle(color: Colors.grey[400], fontSize: 12),
+            ),
+            onTap: () {
+              Navigator.pop(context);
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => MultiVideoPickerUploadPage(
+                    accessToken: _accountManager.accessToken,
+                    channelId: _accountManager.selectedChannelId,
+                    userDisplayName: acct?.displayName ?? '',
+                    userEmail: acct?.email ?? '',
+                    userPhotoUrl: acct?.photoUrl ?? '',
+                    scheduler: _scheduler,
+                    accountManager: _accountManager,
                   ),
                 ),
               );
@@ -572,5 +678,55 @@ class _MainShellState extends State<MainShell> {
         if (v != null) Navigator.pop(ctx, v);
       },
     );
+  }
+
+  Future<void> _showConcurrencyPicker() async {
+    final current = _scheduler.concurrentUploads;
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.grey[900],
+        title: const Text('Concurrent Uploads', style: TextStyle(color: Colors.white)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var n = 1; n <= UploadScheduler.maxConcurrentUploads; n++)
+              ListTile(
+                dense: true,
+                title: Text(
+                  n == 1 ? '1 at a time (serial)' : '$n at a time',
+                  style: const TextStyle(color: Colors.white, fontSize: 14),
+                ),
+                trailing: n == current
+                    ? const Icon(Icons.check, color: Colors.green)
+                    : null,
+                onTap: () => Navigator.pop(ctx, n),
+              ),
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                'Uploads are sent in 5 MB pieces straight from disk, so '
+                'several can run at once without each one holding the whole '
+                'video in memory.\n\n'
+                'Telegram gets its own connection per upload — 4 at a time '
+                'means 4 parallel Telegram connections.',
+                style: TextStyle(color: Colors.grey[500], fontSize: 12),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel', style: TextStyle(color: Colors.grey)),
+          ),
+        ],
+      ),
+    );
+    if (picked == null || picked == current) return;
+    // Notifies listeners, so the queue fills its new slots immediately
+    // instead of waiting for an in-flight upload to finish.
+    await _scheduler.setConcurrentUploads(picked);
+    setState(() {});
   }
 }

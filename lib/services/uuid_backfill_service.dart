@@ -108,7 +108,7 @@ class UuidBackfillService {
       byAsset[job.assetId] = LocalCandidate(
         assetId: job.assetId,
         title: MediaIndex.stripTag(job.title),
-        fileName: job.filePath?.split('/').last,
+        fileName: job.sourceFileName,
         createdAt: job.completedAt ?? job.scheduledDate,
       );
     }

@@ -4,11 +4,13 @@ import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:t/t.dart' as t;
 import 'package:tg/tg.dart' as tg;
 
 import 'telegram_socket.dart';
 import 'media_index.dart';
+import 'upload_cancel.dart';
 import 'upload_scheduler.dart';
 
 class TelegramService extends ChangeNotifier {
@@ -127,16 +129,37 @@ class TelegramService extends ChangeNotifier {
   /// discards the remembered answer first — needed after signing into a
   /// possibly different account, where the cached id belongs to the one
   /// logged out.
-  Future<String?> ensureAccountKey({bool force = false}) async {
+  /// The account probe currently on the wire, shared by every caller.
+  ///
+  /// Several uploads start within milliseconds of each other, and each one
+  /// asks who it is going to — letting them all put a `getUsers` on the
+  /// shared socket at once is exactly the concurrent-request situation
+  /// [_UploadLink] exists to avoid, so they share a single round trip.
+  Future<String?>? _accountKeyInFlight;
+
+  Future<String?> ensureAccountKey({bool force = false}) {
     if (force) {
       // Both, not just the id: a label from the previous account must not
       // outlive the number it belonged to.
       _accountKey = null;
       _accountPhone = null;
+      _accountKeyInFlight = null;
     }
-    if (_accountKey != null && _accountKey!.isNotEmpty) return _accountKey;
-    if (_client == null) return _accountKey;
+    if (_accountKey != null && _accountKey!.isNotEmpty) {
+      return Future<String?>.value(_accountKey);
+    }
+    final running = _accountKeyInFlight;
+    if (running != null) return running;
+    final probe = _resolveAccountKey();
+    _accountKeyInFlight = probe;
+    return probe.whenComplete(() {
+      if (identical(_accountKeyInFlight, probe)) _accountKeyInFlight = null;
+    });
+  }
+
+  Future<String?> _resolveAccountKey() async {
     try {
+      if (_client == null) return _accountKey;
       final res = await _client!.users
           .getUsers(id: [const t.InputUserSelf()])
           .timeout(const Duration(seconds: 15));
@@ -260,6 +283,10 @@ class TelegramService extends ChangeNotifier {
         }
         await _persistDc();
         notifyListeners();
+        // The session is back, so the pool can now open the connections the
+        // queue's concurrency setting asks for — doing it earlier would only
+        // fail, because there is no auth key to build them from yet.
+        unawaited(_fillUploadPool());
         return true;
       } catch (e) {
         lastError = e;
@@ -430,6 +457,7 @@ class TelegramService extends ChangeNotifier {
     // remembered, so the cached id must not survive it.
     await ensureAccountKey(force: true);
     notifyListeners();
+    unawaited(_fillUploadPool());
   }
 
   Future<void> _persistDc() async {
@@ -475,8 +503,10 @@ class TelegramService extends ChangeNotifier {
     await _storage.delete(key: _dcKey);
     _authenticated = false;
     _connected = false;
+    _pagedPeer = null;
     await _streamSub?.cancel();
     _client = null;
+    await _dropIdleLinks();
     clearThumbnailCache();
     notifyListeners();
   }
@@ -506,6 +536,8 @@ class TelegramService extends ChangeNotifier {
     await _connectWithKey(saved, dc: await _readStoredDc());
     _authenticated = true;
     notifyListeners();
+    // disconnect() just dropped the idle links, so the pool is empty now.
+    unawaited(_fillUploadPool());
   }
 
   Future<void> reconnect() => ensureConnected(force: true);
@@ -513,10 +545,19 @@ class TelegramService extends ChangeNotifier {
   Future<void>? _uploadChain;
   bool _uploadBusy = false;
 
-  /// One connection, one upload at a time. Two uploads on the same socket
-  /// interleave, and the reconnect one performs destroys the other's in-flight
-  /// request — both then sit in the 60s timeout and the loop repeats for every
-  /// part (one part per minute).
+  /// Fallback path only: one connection, one upload at a time.
+  ///
+  /// An upload normally runs on a connection of its own (see
+  /// [_openUploadLink]) and never touches this. It is here for the case
+  /// where a second connection cannot be opened at all: two uploads
+  /// interleaved on one socket is worse than two uploads taking turns,
+  /// because the `tg` client hands out a message's seqno *before* it
+  /// awaits the pending acks — a request started in that window goes on
+  /// the wire with a seqno the server has already seen past, answers
+  /// `BAD_MSG_SEQNO`, and the reconnect its retry performs tears down the
+  /// other upload's in-flight request. Both then sit in their 60 s
+  /// timeout, one part a minute, which is what "only one upload works"
+  /// used to look like.
   Future<T> _serialized<T>(Future<T> Function() body) {
     final prev = _uploadChain ?? Future<void>.value();
     final result = prev.then((_) => body());
@@ -524,6 +565,333 @@ class TelegramService extends ChangeNotifier {
     return result;
   }
 
+  /// Opens the connection one upload will run on: its own socket, session
+  /// and seqno counter, built from the auth key the session already has.
+  ///
+  /// A fresh *session* over an existing auth key is exactly what every
+  /// reconnect already does — this one simply stays up for the length of
+  /// one file. Nothing an upload sends is sequenced against a sibling's,
+  /// and a reconnect inside it replaces only its own socket, so one file
+  /// failing can no longer throw away another's in-flight request.
+  ///
+  /// Throws when no connection can be opened; [uploadToSavedMessages] then
+  /// falls back to the shared socket rather than failing the job.
+  Future<_UploadLink> _openUploadLink() async {
+    final seam = uploadLinkOpener;
+    if (seam != null) {
+      final fake = await seam();
+      _openedUploadConnections++;
+      return _UploadLink._(
+        dedicated: true,
+        client: () => fake,
+        reconnect: () async {},
+        close: () async {},
+      );
+    }
+    final connected = _client?.authorizationKey;
+    final tg.AuthorizationKey authKey;
+    if (connected != null) {
+      authKey = connected;
+    } else {
+      final stored = await _storage.read(key: _sessionKey);
+      if (stored == null || stored.isEmpty) {
+        throw StateError('Telegram session expired — sign in again');
+      }
+      authKey = tg.AuthorizationKey.fromJson(
+          jsonDecode(stored) as Map<String, dynamic>);
+    }
+    // The live connection already knows its own datacenter; without one,
+    // the DC the key was minted on is the only one that can decrypt it.
+    final dc = _client != null
+        ? _currentDc
+        : (await _readStoredDc()) ?? _currentDc;
+
+    IoSocket? socket;
+    tg.Client? client;
+
+    Future<tg.Client> open() async {
+      final previous = socket;
+      socket = null;
+      IoSocket? fresh;
+      try {
+        final raw = await Socket.connect(
+          dc.ipAddress,
+          dc.port,
+          timeout: const Duration(seconds: 8),
+        );
+        fresh = IoSocket(raw);
+        final obfuscation = tg.Obfuscation.random(false, dc.id);
+        await fresh.send(obfuscation.preamble);
+        final next = tg.Client(
+          socket: fresh,
+          obfuscation: obfuscation,
+          authorizationKey: authKey,
+          idGenerator: tg.MessageIdGenerator(),
+        );
+        // Every connection negotiates its own layer; a socket that never
+        // said which one it speaks would be answered with the server's
+        // default, which is older than the fields this upload sends.
+        await next
+            .initConnection<t.Config>(
+              apiId: apiId,
+              deviceModel: 'iPhone',
+              systemVersion: 'iOS 17.0',
+              appVersion: '1.0.0',
+              systemLangCode: 'en',
+              langPack: '',
+              langCode: 'en',
+              query: const t.HelpGetConfig(),
+            )
+            .timeout(const Duration(seconds: 20));
+        client = next;
+        socket = fresh;
+        if (previous != null) await previous.close();
+        return next;
+      } catch (e) {
+        if (fresh != null && !identical(fresh, socket)) await fresh.close();
+        rethrow;
+      }
+    }
+
+    try {
+      await open();
+    } catch (_) {
+      client = null;
+      rethrow;
+    }
+
+    _openedUploadConnections++;
+    return _UploadLink._(
+      dedicated: true,
+      client: () {
+        final live = client;
+        if (live == null) throw StateError('Not connected');
+        return live;
+      },
+      reconnect: open,
+      close: () async {
+        final dying = socket;
+        socket = null;
+        client = null;
+        if (dying != null) await dying.close();
+      },
+    );
+  }
+
+  /// The fallback link: the service's own connection. Correct, but
+  /// single-file — [_serialized] is what keeps two uploads from
+  /// interleaving on it.
+  _UploadLink _sharedUploadLink() => _UploadLink._(
+        dedicated: false,
+        client: () {
+          final live = _client;
+          if (live == null) throw StateError('Not connected');
+          return live;
+        },
+        reconnect: () => ensureConnected(force: true),
+        close: () async {},
+      );
+
+  // -------------------------------------------------------------- the pool
+  //
+  // Telegram cannot carry two uploads on one socket (see [_serialized]), so
+  // parallel Telegram uploads need one connection *each*. This pool holds up
+  // to [_poolSize] of them, and [_poolSize] tracks the queue's own
+  // concurrency setting — "4 at a time" therefore means four sockets, not
+  // four jobs taking turns on one.
+
+  /// Connections opened for uploads and currently idle.
+  final List<_UploadLink> _idleLinks = [];
+
+  /// Connections handed out to an upload that is still running.
+  final Set<_UploadLink> _busyLinks = {};
+
+  /// Callers waiting for a connection because the pool is fully out.
+  final List<Completer<_UploadLink>> _linkWaiters = [];
+
+  /// Connections currently being opened, so a burst of uploads cannot all
+  /// pass the "is the pool full?" check before any of them registers.
+  int _linksOpening = 0;
+
+  int _poolSize = UploadScheduler.defaultConcurrentUploads;
+
+  /// How many upload connections have actually been opened.
+  @visibleForTesting
+  int get openedUploadConnections => _openedUploadConnections;
+  int _openedUploadConnections = 0;
+
+  /// Test seam: performs the "open a socket to Telegram" step without any
+  /// network, so a test can watch the pool size itself.
+  @visibleForTesting
+  Future<tg.Client> Function()? uploadLinkOpener;
+
+  /// Configured pool size — what the drawer's concurrency setting asks for.
+  @visibleForTesting
+  int get uploadPoolSize => _poolSize;
+
+  /// Connections currently held (idle or handed to an upload).
+  @visibleForTesting
+  int get openUploadLinks => _idleLinks.length + _busyLinks.length;
+
+  /// Fill the pool up to [_poolSize] right now, rather than waiting for the
+  /// next scheduler pump.
+  @visibleForTesting
+  Future<void> fillPool() => _fillUploadPool();
+
+  /// How many dedicated Telegram connections to keep for uploads.
+  ///
+  /// Mirrors `UploadScheduler.concurrentUploads`, so whatever the drawer is
+  /// set to is exactly how many sockets exist: raising the setting raises
+  /// the number of files Telegram can carry at once, lowering it retires the
+  /// surplus connections.
+  void setUploadPoolSize(int size) {
+    final clamped = size < 1 ? 1 : size;
+    if (clamped == _poolSize) return;
+    _poolSize = clamped;
+    while (_idleLinks.length + _busyLinks.length > _poolSize &&
+        _idleLinks.isNotEmpty) {
+      unawaited(_idleLinks.removeLast().close());
+    }
+    debugPrint('[Upload] Telegram connection pool sized to $_poolSize');
+    // Growing happens in the background: a setting change must never make a
+    // caller wait on sockets.
+    unawaited(_fillUploadPool());
+  }
+
+  /// Opens idle connections until the pool holds [_poolSize] of them.
+  ///
+  /// Best effort by design: when a connection cannot be opened (no session,
+  /// no network) the pool simply stays short and [_acquireUploadLink] falls
+  /// back to whatever it can get.
+  /// The fill currently in flight. Concurrent callers share it rather than
+  /// racing to open the same connections: `setUploadPoolSize` fires a fill
+  /// without awaiting it, so a second one arriving straight after must wait
+  /// for that one instead of returning while it is still opening sockets.
+  Future<void>? _filling;
+
+  Future<void> _fillUploadPool() {
+    final running = _filling;
+    if (running != null) return running;
+    final run = _fillUploadPoolNow().whenComplete(() => _filling = null);
+    _filling = run;
+    return run;
+  }
+
+  Future<void> _fillUploadPoolNow() async {
+    while (_idleLinks.length + _busyLinks.length + _linksOpening < _poolSize) {
+      _linksOpening++;
+      try {
+        final link = await _openUploadLink();
+        if (_idleLinks.length + _busyLinks.length >= _poolSize) {
+          await link.close(); // the pool shrank while this one was opening
+          return;
+        }
+        _idleLinks.add(link);
+        // An upload may have queued while the pool was full — a raised
+        // setting has to hand it the connection, not sit on it.
+        _serviceLinkWaiters();
+      } catch (e) {
+        debugPrint('[Upload] could not pre-open a Telegram connection: $e');
+        return;
+      } finally {
+        _linksOpening--;
+      }
+    }
+  }
+
+  /// A connection for one upload: an idle one if any is free, a fresh one if
+  /// the pool is not yet full, otherwise a wait for the next release.
+  ///
+  /// Throws only when a connection could not be opened at all; the caller
+  /// then falls back to the shared socket.
+  Future<_UploadLink> _acquireUploadLink() async {
+    while (_idleLinks.isNotEmpty) {
+      final link = _idleLinks.removeLast();
+      _busyLinks.add(link);
+      return link;
+    }
+    if (_idleLinks.length + _busyLinks.length + _linksOpening < _poolSize) {
+      _linksOpening++;
+      try {
+        final link = await _openUploadLink();
+        _busyLinks.add(link);
+        return link;
+      } finally {
+        _linksOpening--;
+      }
+    }
+    final waiter = Completer<_UploadLink>();
+    _linkWaiters.add(waiter);
+    return waiter.future;
+  }
+
+  /// Hands [link] back. [discard] retires it instead — used after an upload
+  /// died, where a socket the server has already given up on would only fail
+  /// the next file that drew it.
+  void _releaseUploadLink(_UploadLink link, {bool discard = false}) {
+    _busyLinks.remove(link);
+    if (discard) {
+      unawaited(link.close());
+    } else {
+      _idleLinks.add(link);
+    }
+    // Somebody queued while the pool was full gets first claim on this —
+    // serving them before any shrink keeps a lowered setting from closing
+    // the very connection an upload is waiting for.
+    _serviceLinkWaiters();
+    if (_linkWaiters.isNotEmpty) return;
+    while (_idleLinks.length + _busyLinks.length > _poolSize &&
+        _idleLinks.isNotEmpty) {
+      unawaited(_idleLinks.removeLast().close());
+    }
+  }
+
+  /// Serves whoever is queued on a connection, opening one if there is room.
+  void _serviceLinkWaiters() {
+    if (_linkWaiters.isEmpty) return;
+    if (_idleLinks.isNotEmpty) {
+      final link = _idleLinks.removeLast();
+      _busyLinks.add(link);
+      _linkWaiters.removeAt(0).complete(link);
+      return;
+    }
+    if (_idleLinks.length + _busyLinks.length + _linksOpening >= _poolSize) {
+      return; // genuinely full — the next release will come back here
+    }
+    final waiter = _linkWaiters.removeAt(0);
+    _linksOpening++;
+    _openUploadLink().then((link) {
+      _busyLinks.add(link);
+      waiter.complete(link);
+    }).catchError((Object e) {
+      waiter.completeError(e);
+    }).whenComplete(() {
+      _linksOpening--;
+      _serviceLinkWaiters();
+    });
+  }
+
+  /// Drops every idle connection. Called when the session goes away: a
+  /// socket holding the old auth key is useless after that.
+  Future<void> _dropIdleLinks() async {
+    final stale = List<_UploadLink>.from(_idleLinks);
+    _idleLinks.clear();
+    for (final link in stale) {
+      try {
+        await link.close();
+      } catch (_) {}
+    }
+  }
+
+  /// [shouldAbort] is polled before the file is read and before each
+  /// 512 KB part; when it answers yes the upload throws [UploadCancelled]
+  /// instead of starting another part. Parts already sent stay on the
+  /// server, so a later resume picks up at the first missing one.
+  ///
+  /// Runs on a connection of its own, so several files go up at once — see
+  /// [_openUploadLink]. Only when one cannot be opened does this fall back
+  /// to the shared socket, where it queues behind whatever is already on
+  /// it and says so in the status.
   Future<t.Result<t.UpdatesBase>> uploadToSavedMessages(
     String filePath, {
     String caption = '',
@@ -533,28 +901,65 @@ class TelegramService extends ChangeNotifier {
     int videoDuration = 0,
     Uint8List? thumbBytes,
     bool? videoHint,
-  }) {
-    if (_uploadBusy) onStatus?.call('Waiting for the current upload…');
-    return _serialized(() async {
-      _uploadBusy = true;
-      try {
-        // The upload's completion is what gets counted, so make sure the
-        // account it is going to is known before it lands.
-        await ensureAccountKey();
-        return await _uploadToSavedMessages(
-          filePath,
-          caption: caption,
-          onStatus: onStatus,
-          videoWidth: videoWidth,
-          videoHeight: videoHeight,
-          videoDuration: videoDuration,
-          thumbBytes: thumbBytes,
-          videoHint: videoHint,
-        );
-      } finally {
-        _uploadBusy = false;
-      }
-    });
+    bool Function()? shouldAbort,
+  }) async {
+    onStatus?.call('Connecting…');
+    // The account the copy lands in must be known before it lands. Asked
+    // once, up front, so two uploads starting together cannot both put a
+    // request on the shared socket.
+    await ensureAccountKey();
+
+    _UploadLink? link;
+    try {
+      link = await _acquireUploadLink();
+    } catch (e) {
+      debugPrint('[Upload] private connection unavailable ($e) — '
+          'falling back to the shared socket');
+      if (_uploadBusy) onStatus?.call('Waiting for the current upload…');
+      return _serialized(() async {
+        _uploadBusy = true;
+        try {
+          await ensureConnected();
+          return await _uploadToSavedMessages(
+            filePath,
+            caption: caption,
+            onStatus: onStatus,
+            videoWidth: videoWidth,
+            videoHeight: videoHeight,
+            videoDuration: videoDuration,
+            thumbBytes: thumbBytes,
+            videoHint: videoHint,
+            shouldAbort: shouldAbort,
+            link: _sharedUploadLink(),
+          );
+        } finally {
+          _uploadBusy = false;
+        }
+      });
+    }
+
+    var discard = false;
+    try {
+      return await _uploadToSavedMessages(
+        filePath,
+        caption: caption,
+        onStatus: onStatus,
+        videoWidth: videoWidth,
+        videoHeight: videoHeight,
+        videoDuration: videoDuration,
+        thumbBytes: thumbBytes,
+        videoHint: videoHint,
+        shouldAbort: shouldAbort,
+        link: link,
+      );
+    } catch (e) {
+      // A cancelled upload did nothing to the socket — only a real failure
+      // leaves a connection worth retiring rather than recycling.
+      discard = e is! UploadCancelled;
+      rethrow;
+    } finally {
+      _releaseUploadLink(link, discard: discard);
+    }
   }
 
   Future<t.Result<t.UpdatesBase>> _uploadToSavedMessages(
@@ -566,7 +971,10 @@ class TelegramService extends ChangeNotifier {
     int videoDuration = 0,
     Uint8List? thumbBytes,
     bool? videoHint,
+    bool Function()? shouldAbort,
+    required _UploadLink link,
   }) async {
+    if (shouldAbort?.call() == true) throw const UploadCancelled();
     final file = File(filePath);
     final fileBytes = await file.readAsBytes();
     final fileName = filePath.split('/').last;
@@ -586,8 +994,10 @@ class TelegramService extends ChangeNotifier {
           onStatus?.call(
               'Reconnecting… (resuming at part ${uploadedParts.length + 1}/'
               '${(fileSize / (512 * 1024)).ceil()})');
+          // Only this upload's connection is replaced: a sibling keeps
+          // running on the socket it opened for itself.
+          await link.reconnect();
         }
-        await ensureConnected(force: attempt > 0);
         return await _doUploadFile(fileBytes, fileName, fileSize,
             caption: caption,
             onStatus: onStatus,
@@ -598,7 +1008,9 @@ class TelegramService extends ChangeNotifier {
             videoHint: videoHint,
             fileId: fileId,
             randomId: randomId,
-            uploadedParts: uploadedParts);
+            uploadedParts: uploadedParts,
+            shouldAbort: shouldAbort,
+            link: link);
       } catch (e) {
         debugPrint('[Upload] attempt ${attempt + 1} failed: $e');
         if (attempt < 2 && !_isNonRetryable(e)) {
@@ -611,6 +1023,9 @@ class TelegramService extends ChangeNotifier {
   }
 
   bool _isNonRetryable(Object e) {
+    // A pause, not a fault: reconnecting would only start the file over on
+    // a queue that is meant to be standing still.
+    if (e is UploadCancelled) return true;
     final s = e.toString();
     if (s.contains('AUTH_KEY_UNREGISTERED')) return true;
     if (s.contains('session expired')) return true;
@@ -632,6 +1047,8 @@ class TelegramService extends ChangeNotifier {
     required int fileId,
     required int randomId,
     required Set<int> uploadedParts,
+    bool Function()? shouldAbort,
+    required _UploadLink link,
   }) async {
     const chunkSize = 512 * 1024;
     const bigFileThreshold = 10 * 1024 * 1024;
@@ -639,6 +1056,8 @@ class TelegramService extends ChangeNotifier {
     final isBigFile = fileSize > bigFileThreshold;
 
     for (int i = 0; i < totalParts; i++) {
+      // Between parts, never mid-request — same rule as the YouTube side.
+      if (shouldAbort?.call() == true) throw const UploadCancelled();
       if (uploadedParts.contains(i)) continue;
       onStatus?.call('Uploading part ${i + 1}/$totalParts…');
       final start = i * chunkSize;
@@ -653,6 +1072,7 @@ class TelegramService extends ChangeNotifier {
         chunk: chunk,
         uploadedParts: uploadedParts,
         onStatus: onStatus,
+        link: link,
       );
     }
 
@@ -676,7 +1096,7 @@ class TelegramService extends ChangeNotifier {
         forceFile: false,
         spoiler: false,
         file: inputFile,
-        thumb: await _uploadThumb(thumbBytes, onStatus: onStatus),
+        thumb: await _uploadThumb(thumbBytes, onStatus: onStatus, link: link),
         mimeType: _videoMimeTypes[ext] ?? 'video/mp4',
         attributes: [
           t.DocumentAttributeVideo(
@@ -705,7 +1125,7 @@ class TelegramService extends ChangeNotifier {
         forceFile: isImage,
         spoiler: false,
         file: inputFile,
-        thumb: await _uploadThumb(thumbBytes, onStatus: onStatus),
+        thumb: await _uploadThumb(thumbBytes, onStatus: onStatus, link: link),
         mimeType: isImage
             ? _imageMimeTypes[ext]!
             : 'application/octet-stream',
@@ -716,7 +1136,7 @@ class TelegramService extends ChangeNotifier {
     }
 
     onStatus?.call('Sending to Telegram…');
-    final sendResult = await _client!.messages.sendMedia(
+    final sendResult = await link.client.messages.sendMedia(
       peer: const t.InputPeerSelf(),
       media: media,
       message: caption,
@@ -748,6 +1168,7 @@ class TelegramService extends ChangeNotifier {
   Future<t.InputFileBase?> _uploadThumb(
     Uint8List? bytes, {
     void Function(String)? onStatus,
+    required _UploadLink link,
   }) async {
     if (bytes == null || bytes.isEmpty) return null;
     const maxThumbBytes = 190 * 1024;
@@ -764,10 +1185,14 @@ class TelegramService extends ChangeNotifier {
       try {
         if (attempt > 0) {
           onStatus?.call('Reconnecting… (thumbnail)');
-          await ensureConnected(force: true);
+          // Only this upload's connection is replaced: a sibling upload is
+          // mid-part on its own socket and must not be torn down by ours.
+          await link.reconnect();
         }
-        final client = _client;
-        if (client == null) throw StateError('Not connected');
+        // Read through the link, not `_client`: the thumbnail belongs to the
+        // same file as the video it previews, so it has to travel on the
+        // socket that upload owns.
+        final client = link.client;
         final res = await client.upload
             .saveFilePart(
               fileId: thumbFileId,
@@ -807,16 +1232,22 @@ class TelegramService extends ChangeNotifier {
     required Uint8List chunk,
     required Set<int> uploadedParts,
     void Function(String)? onStatus,
+    required _UploadLink link,
   }) async {
     Object? last;
     for (var attempt = 0; attempt < 3; attempt++) {
       try {
         if (attempt > 0) {
           onStatus?.call('Reconnecting… (part ${part + 1}/$totalParts)');
-          await ensureConnected(force: true);
+          // Only this upload's connection is replaced — see the note in
+          // [_uploadThumb]. Forcing the *shared* connection down here used
+          // to tear the wire out from under every other upload in flight.
+          await link.reconnect();
         }
-        final client = _client;
-        if (client == null) throw StateError('Not connected');
+        // Through the link, not `_client`: parts sent on the shared socket
+        // interleave with a sibling's and come back BAD_MSG_SEQNO, which is
+        // exactly the "only one upload works" stall.
+        final client = link.client;
 
         final bytes = Uint8List.fromList(chunk);
         final result = isBigFile
@@ -864,6 +1295,24 @@ class TelegramService extends ChangeNotifier {
 
   /// True once at least one history fetch has succeeded in this run.
   bool get hasSynced => _hasSyncedMessages;
+
+  // Scroll-batched grid state (see [startPagedSync] / [loadMorePaged]).
+  // The Telegram page shows one batch of [pagedBatchSize] tiles at a time
+  // and asks for the next only when the user reaches the bottom, so the
+  // merged list, each filter's offset and each tab's round-robin position
+  // all have to outlive a single call.
+  final Map<int, SavedMessageItem> _pagedById = {};
+
+  /// Ids ever absorbed into the paged grid. Kept even when an item is
+  /// deleted, so a page that was already in flight when the delete happened
+  /// cannot put the dead message back on screen.
+  final Set<int> _pagedSeen = {};
+  final Map<_PagedSource, _PagedCursor> _pagedCursors = {};
+  final Map<TelegramTab, int> _pagedRotation = {};
+
+  /// Resolved Saved Messages peer, kept so a batch of pages costs one
+  /// lookup instead of one per filter. Dropped with the session.
+  t.InputPeerBase? _pagedPeer;
 
   /// Everything the grid can show: a walk through history plus one
   /// server-side filter query per media category, merged by message id.
@@ -1014,60 +1463,362 @@ class TelegramService extends ChangeNotifier {
 
     while (collected.length < maxMessages) {
       final limit = (maxMessages - collected.length).clamp(1, pageSize);
-      final res = await _client!.messages.search(
-        peer: target,
-        q: '',
-        fromId: null,
-        savedPeerId: null,
-        savedReaction: null,
-        topMsgId: null,
-        filter: filter,
-        minDate: DateTime(1970),
-        maxDate: DateTime(2100),
-        offsetId: offsetId,
-        addOffset: 0,
-        limit: limit,
-        maxId: 0,
-        minId: 0,
-        hash: 0,
-      ).timeout(const Duration(seconds: 20));
-      if (res.error != null) {
-        final err = res.error;
-        if (err != null &&
-            err.errorCode == 401 &&
-            err.errorMessage == 'AUTH_KEY_UNREGISTERED') {
-          debugPrint('Auth key unregistered — clearing session');
-          await clearSession();
-          throw StateError('AUTH_KEY_UNREGISTERED');
-        }
-        throw Exception('Search failed: ${res.error}');
-      }
-
-      final raw = _rawMessages(res.result);
-      if (raw.isEmpty) break;
-
-      int? lowest;
-      for (final m in raw) {
-        final id = m is t.Message
-            ? m.id
-            : m is t.MessageEmpty
-                ? m.id
-                : null;
-        if (id != null && (lowest == null || id < lowest)) lowest = id;
-      }
-      if (lowest == null || lowest >= offsetId) break;
+      final page = await _searchPage(filter,
+          peer: target, offsetId: offsetId, limit: limit);
+      if (page.items.isEmpty) break;
 
       var added = 0;
-      for (final item in _parseMessagesBase(res.result)) {
+      for (final item in page.items) {
         if (seen.add(item.id)) {
           collected.add(item);
           added++;
         }
       }
       if (added > 0) onPage?.call(List<SavedMessageItem>.of(collected));
-      if (raw.length < limit) break;
-      offsetId = lowest;
+      if (page.nextOffsetId == null) break;
+      offsetId = page.nextOffsetId!;
     }
+  }
+
+  /// One `messages.search` round trip: a single page of one media filter,
+  /// newest first. The full history fetch and the scroll-batched grid both
+  /// page off this, so the offset, stop and dead-session rules live in
+  /// exactly one place.
+  ///
+  /// A null `nextOffsetId` on the result means the filter has nothing left
+  /// to give from [offsetId] onwards.
+  Future<_SearchPage> _searchPage(
+    t.MessagesFilterBase filter, {
+    t.InputPeerBase? peer,
+    int offsetId = 1 << 30,
+    int limit = 50,
+    bool afterFloodWait = false,
+  }) async {
+    final target = peer ?? await _resolveSelfPeer();
+    final res = await _client!.messages.search(
+      peer: target,
+      q: '',
+      fromId: null,
+      savedPeerId: null,
+      savedReaction: null,
+      topMsgId: null,
+      filter: filter,
+      minDate: DateTime(1970),
+      maxDate: DateTime(2100),
+      offsetId: offsetId,
+      addOffset: 0,
+      limit: limit,
+      maxId: 0,
+      minId: 0,
+      hash: 0,
+    ).timeout(const Duration(seconds: 20));
+    if (res.error != null) {
+      final err = res.error;
+      if (err != null &&
+          err.errorCode == 401 &&
+          err.errorMessage == 'AUTH_KEY_UNREGISTERED') {
+        debugPrint('Auth key unregistered — clearing session');
+        await clearSession();
+        throw StateError('AUTH_KEY_UNREGISTERED');
+      }
+      // The server throttles how often one account may run a search, and
+      // this grid pages several filters back to back. A short throttle is
+      // cheaper than a failed batch: sit out the requested seconds and ask
+      // once more. Anything longer than [_maxFloodWaitSeconds] surfaces
+      // as an error instead of holding the progress bar hostage.
+      final flood = err == null
+          ? null
+          : int.tryParse(RegExp(r'FLOOD_(?:PREMIUM_)?WAIT_(\d+)')
+                  .firstMatch(err.errorMessage)
+                  ?.group(1) ??
+              '');
+      if (flood != null && flood <= _maxFloodWaitSeconds && !afterFloodWait) {
+        debugPrint('[TG] search throttled — waiting ${flood + 1}s, then retrying');
+        await Future<void>.delayed(Duration(seconds: flood + 1));
+        return _searchPage(
+          filter,
+          peer: peer,
+          offsetId: offsetId,
+          limit: limit,
+          afterFloodWait: true,
+        );
+      }
+      throw Exception('Search failed: ${res.error}');
+    }
+
+    final base = res.result;
+    final count = _totalCount(base);
+    final raw = _rawMessages(base);
+    if (raw.isEmpty) return _SearchPage(const [], null, count);
+
+    int? lowest;
+    for (final m in raw) {
+      final id = m is t.Message
+          ? m.id
+          : m is t.MessageEmpty
+              ? m.id
+              : null;
+      if (id != null && (lowest == null || id < lowest)) lowest = id;
+    }
+    // No movement past the previous offset means the server has nothing
+    // more to hand over; an empty page is how a caller's loop stops.
+    if (lowest == null || lowest >= offsetId) {
+      return _SearchPage(const [], null, count);
+    }
+    return _SearchPage(
+      _parseMessagesBase(base),
+      raw.length < limit ? null : lowest,
+      count,
+    );
+  }
+
+  /// The server's total for a filtered search, when the response carried
+  /// one. `messages.messages` — everything fit in one page — has no count,
+  /// and the caller then falls back to what has actually been loaded.
+  static int? _totalCount(t.MessagesMessagesBase? base) {
+    if (base is t.MessagesMessagesSlice) return base.count;
+    if (base is t.MessagesChannelMessages) return base.count;
+    return null;
+  }
+
+  /// How many messages one grid batch holds. The page asks for the next
+  /// batch only once the user has scrolled to the bottom.
+  static const int pagedBatchSize = 50;
+
+  /// The longest `FLOOD_WAIT` one page request will sit through before it
+  /// gives up and lets the page show its error banner. Short waits are
+  /// routine — a grid that pages several filters in a row trips the
+  /// server's search throttle — so paying them off keeps the batch alive.
+  static const int _maxFloodWaitSeconds = 15;
+
+  /// Pause between two search requests of the same burst. The server
+  /// throttles rapid searches; a breath in between costs a fraction of a
+  /// second and avoids paying a multi-second FLOOD_WAIT later.
+  static const Duration _searchPacing = Duration(milliseconds: 250);
+
+  /// Same ceiling the full fetch applies per filter: a source stops being
+  /// paged once it has handed over this many messages.
+  static const int _pagedMaxPerSource = 20000;
+
+  /// Which filters each grid tab pages through, in round-robin order.
+  ///
+  /// The document filter rides along with Videos and Photos as well as
+  /// Files: Telegram only flags a document as a video from the MIME type it
+  /// receives, so an old `video/mov` upload lives in the document filter —
+  /// and photos sent as file do too, which is how they reach the Photos tab.
+  /// [pagedTotal] deliberately reads its own map: which filters a tab
+  /// *loads from* is a loading concern and must not be added into its count.
+  static const Map<TelegramTab, List<_PagedSource>> _tabSources = {
+    TelegramTab.videos: [_PagedSource.videos, _PagedSource.documents],
+    TelegramTab.photos: [_PagedSource.photos, _PagedSource.documents],
+    TelegramTab.files: [
+      _PagedSource.documents,
+      _PagedSource.music,
+      _PagedSource.voice,
+      _PagedSource.gifs,
+    ],
+  };
+
+  /// The filters whose server-side counts add up to a tab's total.
+  ///
+  /// Telegram's media filters partition a chat's documents, so the sum is
+  /// the tab's real size. Photos cannot count the images sent as file — the
+  /// document filter does not split them out — so the page floors every
+  /// total with what has actually loaded and the number climbs as those
+  /// are discovered.
+  static const Map<TelegramTab, List<_PagedSource>> _tabCountSources = {
+    TelegramTab.videos: [_PagedSource.videos],
+    TelegramTab.photos: [_PagedSource.photos],
+    TelegramTab.files: [
+      _PagedSource.documents,
+      _PagedSource.music,
+      _PagedSource.voice,
+      _PagedSource.gifs,
+    ],
+  };
+
+  /// First batch for the grid: one page of every media filter, newest
+  /// first. The page calls this on open and on a pull-to-refresh; deeper
+  /// pages arrive one at a time through [loadMorePaged] as the user
+  /// scrolls, so opening the page costs a handful of requests instead of
+  /// the hundreds a full history walk used to fire.
+  ///
+  /// [onPage] fires with the merged, newest-first list after every source's
+  /// first page, so each tab fills in as soon as its own filter answers.
+  Future<List<SavedMessageItem>> startPagedSync({
+    void Function(List<SavedMessageItem> soFar)? onPage,
+  }) async {
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try {
+        await ensureConnected(force: attempt > 0);
+        _pagedById.clear();
+        _pagedSeen.clear();
+        _pagedCursors.clear();
+        _pagedPeer = null;
+        for (final tab in TelegramTab.values) {
+          _pagedRotation[tab] = 0;
+        }
+        final peer = await _resolveSelfPeer();
+        _pagedPeer = peer;
+
+        // A refused filter only costs that category while anything at all
+        // came back; the first failure is remembered so a load that got
+        // nothing can still end in an error the page can show. Sources
+        // that fail here are retried later — their cursor never marked
+        // exhausted, the tab's round-robin walks back into them.
+        Object? firstError;
+        final sources = _PagedSource.values;
+        for (var i = 0; i < sources.length; i++) {
+          if (i > 0) await Future<void>.delayed(_searchPacing);
+          final source = sources[i];
+          try {
+            await _advancePagedSource(source, peer);
+            onPage?.call(_pagedList());
+          } catch (e) {
+            debugPrint('[TG] paged ${source.name} page failed: $e');
+            firstError ??= e;
+          }
+        }
+
+        if (_pagedById.isEmpty && firstError != null) throw firstError;
+
+        _lastFetchedMessages = _pagedList();
+        _hasSyncedMessages = true;
+        _syncGeneration++;
+        // A refresh is the user telling us the current tiles are wrong, so
+        // give the ones that came back empty another chance.
+        clearFailedThumbnails();
+        notifyListeners();
+        return _pagedList();
+      } catch (e) {
+        if (attempt == 0 && !_isNonRetryable(e)) continue;
+        rethrow;
+      }
+    }
+    throw StateError('Failed to get saved messages');
+  }
+
+  /// The next batch for one tab: advances that tab's filters by one page
+  /// each, round-robin, so a batch is never the whole history. A step that
+  /// does not move this tab — the shared document filter answering for
+  /// another tab — is followed by the next source within the same batch,
+  /// so every scroll still brings this tab roughly one batch of new tiles.
+  /// Only the page's scroll gate should call this.
+  ///
+  /// Returns the merged grid list (only what has been paged so far — a
+  /// background full fetch must not make the grid jump past its batches).
+  Future<List<SavedMessageItem>> loadMorePaged(TelegramTab tab) async {
+    final sources = _tabSources[tab]!;
+    var peer = _pagedPeer;
+    if (peer == null) {
+      peer = _pagedPeer = await _resolveSelfPeer();
+    }
+    final before = _pagedTabCount(tab);
+
+    // One refused page costs that source only — its cursor never moved,
+    // so the next scroll tries it again. Only when nothing at all came
+    // back does the batch fail as a whole and the page show its banner.
+    Object? firstError;
+    var fetched = false;
+    for (var i = 0; i < sources.length; i++) {
+      final index = (_pagedRotation[tab] ?? 0) % sources.length;
+      _pagedRotation[tab] = index + 1;
+      final source = sources[index];
+      final cursor = _pagedCursors[source];
+      if (cursor != null && cursor.exhausted) continue;
+      if (fetched) await Future<void>.delayed(_searchPacing);
+      try {
+        await _advancePagedSource(source, peer);
+        fetched = true;
+      } catch (e) {
+        debugPrint('[TG] paged ${source.name} batch page failed: $e');
+        firstError ??= e;
+      }
+      if (_pagedTabCount(tab) - before >= pagedBatchSize) break;
+    }
+    if (!fetched && firstError != null) throw firstError;
+
+    _absorbIntoLastFetched(_pagedById.values);
+    return _pagedList();
+  }
+
+  /// Whether [tab] has any filter left to page through — the page's signal
+  /// that reaching the bottom is worth asking for another batch.
+  bool pagedHasMore(TelegramTab tab) {
+    for (final source in _tabSources[tab]!) {
+      final cursor = _pagedCursors[source];
+      if (cursor == null || !cursor.exhausted) return true;
+    }
+    return false;
+  }
+
+  /// The server's total for [tab]'s own filters: the number behind the
+  /// count in the folder row. Null until the first page of any of those
+  /// filters has come back, in which case the caller shows what is loaded.
+  int? pagedTotal(TelegramTab tab) {
+    int? total;
+    for (final source in _tabCountSources[tab]!) {
+      final count = _pagedCursors[source]?.count;
+      if (count == null) continue;
+      total = (total ?? 0) + count;
+    }
+    return total;
+  }
+
+  /// One filter's next page into the merged grid state.
+  Future<void> _advancePagedSource(_PagedSource source, t.InputPeerBase peer) async {
+    final cursor = _pagedCursors.putIfAbsent(source, () => _PagedCursor());
+    await ensureConnected();
+    final page = await _searchPage(source.filter,
+        peer: peer, offsetId: cursor.offsetId, limit: pagedBatchSize);
+
+    cursor.count ??= page.count;
+    for (final item in page.items) {
+      if (_pagedSeen.add(item.id)) {
+        _pagedById[item.id] = item;
+      }
+    }
+    cursor.collected += page.items.length;
+    if (page.nextOffsetId == null || cursor.collected >= _pagedMaxPerSource) {
+      cursor.exhausted = true;
+    } else {
+      cursor.offsetId = page.nextOffsetId!;
+    }
+  }
+
+  List<SavedMessageItem> _pagedList() => _sortedNewestFirst(_pagedById.values);
+
+  /// How many tiles the merged grid currently holds for [tab] — the
+  /// fallback behind the folder-row count until a server total arrives,
+  /// and the size a batch has to grow by before it stops paging.
+  int _pagedTabCount(TelegramTab tab) {
+    var n = 0;
+    for (final item in _pagedById.values) {
+      switch (tab) {
+        case TelegramTab.videos:
+          if (item.mediaType == SavedMediaType.video) n++;
+        case TelegramTab.photos:
+          if (item.mediaType == SavedMediaType.photo) n++;
+        case TelegramTab.files:
+          if (item.mediaType == SavedMediaType.document ||
+              item.mediaType == SavedMediaType.audio) n++;
+      }
+    }
+    return n;
+  }
+
+  /// Folds the paged grid into the cached history without dropping anything
+  /// a full `getSavedMessages` walk put there: badge checks and the stream
+  /// server look items up by id in this list, so between refreshes it may
+  /// only grow.
+  void _absorbIntoLastFetched(Iterable<SavedMessageItem> items) {
+    final byId = <int, SavedMessageItem>{
+      for (final m in _lastFetchedMessages) m.id: m,
+    };
+    for (final item in items) {
+      byId[item.id] = item;
+    }
+    _lastFetchedMessages = _sortedNewestFirst(byId.values);
   }
 
   Future<t.InputPeerBase> _resolveSelfPeer() async {
@@ -1404,6 +2155,12 @@ class TelegramService extends ChangeNotifier {
           'Telegram ${res.error!.errorCode}: ${res.error!.errorMessage}');
     }
     _lastFetchedMessages.removeWhere((m) => targets.contains(m.id));
+    // The grid's own copy has to go in the same pass: the next batch
+    // rebuilds its list from this map, and a message the server no longer
+    // has must not reappear on the next scroll. `_pagedSeen` deliberately
+    // keeps the ids, so a page that was already in flight when the delete
+    // happened cannot put them back either.
+    _pagedById.removeWhere((id, _) => targets.contains(id));
     _syncGeneration++;
     notifyListeners();
     debugPrint('[TG] deleted ${targets.length} messages');
@@ -1446,6 +2203,12 @@ class TelegramService extends ChangeNotifier {
         _lastFetchedMessages[i] = _copyCaption(_lastFetchedMessages[i], newCaption);
         break;
       }
+    }
+    // Same for the paged grid: it rebuilds its list from this map, so a
+    // caption edit that only landed here would be undone by the next batch.
+    final paged = _pagedById[messageId];
+    if (paged != null) {
+      _pagedById[messageId] = _copyCaption(paged, newCaption);
     }
     _syncGeneration++;
     notifyListeners();
@@ -1621,10 +2384,24 @@ class TelegramService extends ChangeNotifier {
     } else if (media is t.MessageMediaDocument) {
       final doc = media.document;
       if (doc is t.Document) {
+        var sticker = false;
+        var animated = false;
         for (final attr in doc.attributes) {
           if (attr is t.DocumentAttributeVideo) return SavedMediaType.video;
+          if (attr is t.DocumentAttributeSticker) sticker = true;
+          if (attr is t.DocumentAttributeAnimated) animated = true;
         }
         if (doc.mimeType.startsWith('video/')) return SavedMediaType.video;
+        // A photo sent "as file" — or forwarded from an app that attaches
+        // pictures that way — reaches Telegram as a document with an image
+        // MIME type, never as MessageMediaPhoto. It is still a picture, and
+        // classifying it as a plain document is what pushed real photos into
+        // the Files tab. The file's extension plays no part in any of this;
+        // the message's media kind does. Stickers and GIFs are images too,
+        // but they are not photos — they keep their place in Files.
+        if (doc.mimeType.startsWith('image/') && !sticker && !animated) {
+          return SavedMediaType.photo;
+        }
         if (doc.mimeType.startsWith('audio/')) return SavedMediaType.audio;
         return SavedMediaType.document;
       }
@@ -1642,6 +2419,9 @@ class TelegramService extends ChangeNotifier {
       try { await _ioSocket!.close(); } catch (_) {}
       _ioSocket = null;
     }
+    // Pooled upload connections carry the same auth key on sockets this
+    // teardown just invalidated; the next upload opens fresh ones.
+    unawaited(_dropIdleLinks());
     notifyListeners();
   }
 
@@ -1712,22 +2492,8 @@ class TelegramService extends ChangeNotifier {
 
     // Mutable: a FILE_REFERENCE_EXPIRED below re-reads the message and swaps
     // in the refreshed reference, so the location has to be rebuildable.
-    t.InputFileLocationBase buildLocation(SavedMessageItem it) {
-      if (it.mediaType == SavedMediaType.photo) {
-        return t.InputPhotoFileLocation(
-          id: it.thumbnailId!,
-          accessHash: it.thumbnailAccessHash!,
-          fileReference: it.thumbnailFileReference!,
-          thumbSize: it.fullSizeType ?? it.thumbSize ?? '',
-        );
-      }
-      return t.InputDocumentFileLocation(
-        id: it.thumbnailId!,
-        accessHash: it.thumbnailAccessHash!,
-        fileReference: it.thumbnailFileReference!,
-        thumbSize: '',
-      );
-    }
+    t.InputFileLocationBase buildLocation(SavedMessageItem it) =>
+        _fileLocation(it);
 
     var location = buildLocation(item);
 
@@ -2001,67 +2767,311 @@ class TelegramService extends ChangeNotifier {
     return null;
   }
 
+  /// Writable folder for downloads.
+  ///
+  /// `Directory.systemTemp` is the app container's `tmp` on iOS but
+  /// `/data/local/tmp` on Android, where an ordinary app has no write access
+  /// — the `create()` there threw before the `try` and took the whole
+  /// download with it. The documents directory is writable on every platform
+  /// and outlives the app, which is what the share sheet needs.
+  Future<Directory> _downloadDir() async {
+    Directory base;
+    try {
+      base = await getApplicationDocumentsDirectory();
+    } catch (e) {
+      debugPrint('[Download] path_provider unavailable: $e — using temp dir');
+      base = Directory.systemTemp;
+    }
+    final dir = Directory('${base.path}/Telegram Downloads');
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return dir;
+  }
+
+  /// Where [item]'s bytes live. Photos are not documents: handing a photo id
+  /// to `InputDocumentFileLocation` is rejected outright, which is how a
+  /// photo used to "download" into a 0-byte file that the UI then reported
+  /// as a success.
+  t.InputFileLocationBase _fileLocation(SavedMessageItem it) {
+    if (it.mediaType == SavedMediaType.photo) {
+      return t.InputPhotoFileLocation(
+        id: it.thumbnailId!,
+        accessHash: it.thumbnailAccessHash!,
+        fileReference: it.thumbnailFileReference!,
+        thumbSize: it.fullSizeType ?? it.thumbSize ?? '',
+      );
+    }
+    return t.InputDocumentFileLocation(
+      id: it.thumbnailId!,
+      accessHash: it.thumbnailAccessHash!,
+      fileReference: it.thumbnailFileReference!,
+      thumbSize: '',
+    );
+  }
+
+  static const Map<String, String> _mimeExtensions = {
+    'video/mp4': 'mp4',
+    'video/quicktime': 'mov',
+    'video/x-matroska': 'mkv',
+    'video/webm': 'webm',
+    'video/x-msvideo': 'avi',
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/gif': 'gif',
+    'image/webp': 'webp',
+    'audio/mp4': 'm4a',
+    'audio/mpeg': 'mp3',
+    'audio/ogg': 'ogg',
+    'application/pdf': 'pdf',
+    'application/zip': 'zip',
+    'application/json': 'json',
+    'text/plain': 'txt',
+    'application/msword': 'doc',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
+        'docx',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  };
+
+  static String _extensionFor(SavedMessageItem item) {
+    final mime = (item.mimeType ?? '').toLowerCase();
+    final known = _mimeExtensions[mime];
+    if (known != null) return known;
+    if (mime.contains('/')) {
+      final sub = mime.split('/').last;
+      if (RegExp(r'^[a-z0-9]{1,8}$').hasMatch(sub)) return sub;
+    }
+    switch (item.mediaType) {
+      case SavedMediaType.photo:
+        return 'jpg';
+      case SavedMediaType.video:
+        return 'mp4';
+      case SavedMediaType.audio:
+        return 'm4a';
+      case SavedMediaType.document:
+        return 'bin';
+      case SavedMediaType.none:
+        return 'bin';
+    }
+  }
+
+  /// The document's own name when it has one — otherwise an id-based name —
+  /// made unique inside [dir] so re-downloading doesn't overwrite a previous
+  /// copy (or, worse, be silently reported as done for a file that was never
+  /// written).
+  static String _downloadFileName(SavedMessageItem item, Directory dir) {
+    var stem = (item.fileName ?? '')
+        .replaceAll(RegExp(r'[/\\:*?"<>|]'), '_')
+        .trim();
+    var ext = '';
+    if (stem.isEmpty) {
+      stem = 'telegram_${item.id}';
+      ext = '.${_extensionFor(item)}';
+    } else {
+      final dot = stem.lastIndexOf('.');
+      if (dot > 0 && dot < stem.length - 1) {
+        ext = stem.substring(dot);
+        stem = stem.substring(0, dot);
+      } else {
+        ext = '.${_extensionFor(item)}';
+      }
+    }
+    if (stem.isEmpty) stem = 'telegram_${item.id}';
+
+    var candidate = '$stem$ext';
+    var n = 1;
+    while (File('${dir.path}/$candidate').existsSync() && n < 100) {
+      candidate = '$stem($n)$ext';
+      n++;
+    }
+    return candidate;
+  }
+
+  /// Downloads the full-size bytes of [item] and returns the file path.
+  ///
+  /// Never throws: every failure comes back as `null` with the reason handed
+  /// to [onError], so the caller can tell the user what went wrong instead of
+  /// watching a button do nothing.
   Future<String?> downloadVideoFile(
     SavedMessageItem item, {
     void Function(double)? onProgress,
     void Function(String)? onStatus,
+    void Function(String)? onError,
   }) async {
-    if (item.thumbnailId == null || item.thumbnailAccessHash == null || item.thumbnailFileReference == null) {
+    String? fail(String reason) {
+      debugPrint('[Download] id=${item.id} failed: $reason');
+      onError?.call(reason);
       return null;
     }
-    final dir = Directory('${Directory.systemTemp.path}/tg_downloads');
-    if (!await dir.exists()) await dir.create(recursive: true);
-    final fileName = 'tg_${item.id}_${DateTime.now().millisecondsSinceEpoch}.mp4';
-    final filePath = '${dir.path}/$fileName';
-    final file = File(filePath);
 
-    final location = t.InputDocumentFileLocation(
-      id: item.thumbnailId!,
-      accessHash: item.thumbnailAccessHash!,
-      fileReference: item.thumbnailFileReference!,
-      thumbSize: '',
-    );
+    if (item.thumbnailId == null ||
+        item.thumbnailAccessHash == null ||
+        item.thumbnailFileReference == null) {
+      return fail('This item has no downloadable file');
+    }
+
+    Directory dir;
+    try {
+      dir = await _downloadDir();
+    } catch (e) {
+      return fail('Cannot create a download folder: $e');
+    }
+
+    final file = File('${dir.path}/${_downloadFileName(item, dir)}');
+    var location = _fileLocation(item);
+    var refRefreshed = false;
+    final total = item.fileSize;
+    const chunkSize = 512 * 1024;
+
+    RandomAccessFile? raf;
+    Future<void> closeRaf() async {
+      final f = raf;
+      raf = null;
+      if (f == null) return;
+      try {
+        await f.close();
+      } catch (_) {}
+    }
+
+    Future<String?> bail(String reason) async {
+      await closeRaf();
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+      return fail(reason);
+    }
 
     try {
-      final raf = await file.open(mode: FileMode.write);
-      int offset = 0;
-      const chunkSize = 512 * 1024;
-      int totalDownloaded = 0;
-      int? totalSize;
-
+      raf = await file.open(mode: FileMode.write);
       onStatus?.call('Starting download…');
 
+      int offset = 0; // first byte still owed
+      int written = 0;
+      var shortReads = 0;
+
       while (true) {
-        final result = await _client!.upload.getFile(
-          precise: false,
-          cdnSupported: false,
-          location: location,
-          offset: offset,
-          limit: chunkSize,
-        ).timeout(const Duration(seconds: 30));
+        // `getFile` only takes offsets divisible by 4096, so requests are
+        // always made at an aligned offset and the bytes before `offset` are
+        // dropped from the response.
+        final aligned = (offset ~/ 4096) * 4096;
+        Uint8List? chunk;
+        String? lastError;
 
-        if (result.error != null) break;
-        if (result.result is! t.UploadFile) break;
+        for (var attempt = 0; attempt < 4 && chunk == null; attempt++) {
+          if (_client == null) {
+            try {
+              await ensureConnected();
+            } catch (e) {
+              lastError = 'Not connected to Telegram ($e)';
+              continue;
+            }
+          }
+          try {
+            final result = await _client!.upload
+                .getFile(
+                  precise: false,
+                  cdnSupported: false,
+                  location: location,
+                  offset: aligned,
+                  limit: chunkSize,
+                )
+                .timeout(const Duration(seconds: 30));
 
-        final uploadFile = result.result as t.UploadFile;
-        if (uploadFile.bytes.isEmpty) break;
+            final err = result.error;
+            if (err != null) {
+              final msg = err.errorMessage;
+              lastError = msg;
+              debugPrint('[Download] id=${item.id} offset=$aligned '
+                  'attempt=$attempt: $msg');
+              if (msg.contains('FILE_REFERENCE') && !refRefreshed) {
+                // Telegram drops file references after a while; re-reading
+                // the message swaps in a fresh one.
+                refRefreshed = true;
+                if (await _refreshMessageReference(item.id)) {
+                  location = _fileLocation(item);
+                  continue;
+                }
+              }
+              if (msg.startsWith('FILE_MIGRATE')) {
+                lastError = 'the file lives on another Telegram data '
+                    'center ($msg), which this session is not connected to';
+                break;
+              }
+              if (msg.contains('LOCATION_INVALID') || msg.contains('OFFSET')) {
+                break;
+              }
+              continue;
+            }
+            if (result.result is! t.UploadFile) {
+              lastError = 'Telegram sent an unexpected response';
+              continue;
+            }
+            final bytes = (result.result as t.UploadFile).bytes;
+            if (bytes.isEmpty) break;
+            chunk = bytes;
+          } catch (e) {
+            lastError = '$e';
+            debugPrint(
+                '[Download] id=${item.id} offset=$aligned threw: $e');
+            final s = e.toString();
+            if (s.contains('SocketException') ||
+                s.contains('Timeout') ||
+                s.contains('Closed')) {
+              try {
+                await ensureConnected(force: true);
+              } catch (_) {}
+            }
+          }
+        }
 
-        await raf.writeFrom(uploadFile.bytes);
-        totalDownloaded += uploadFile.bytes.length;
-        offset += uploadFile.bytes.length;
+        if (chunk == null) {
+          return bail('Download failed: ${lastError ?? 'Telegram returned no data'}');
+        }
 
-        totalSize ??= uploadFile.bytes.length;
-        onProgress?.call(totalDownloaded / (totalSize + 1));
-        onStatus?.call('Downloaded ${(totalDownloaded / 1024 / 1024).toStringAsFixed(1)} MB');
+        final skip = offset - aligned;
+        if (skip >= chunk.length) {
+          return bail('Telegram sent a chunk that does not cover the file offset');
+        }
+        await raf!.writeFrom(chunk, skip, chunk.length);
+        final delta = chunk.length - skip;
+        offset += delta;
+        written += delta;
+
+        if (total != null && total > 0) {
+          onProgress?.call((written / total).clamp(0.0, 1.0));
+          onStatus?.call(
+              'Downloaded ${(written / 1024 / 1024).toStringAsFixed(1)} MB of '
+              '${(total / 1000 / 1000).toStringAsFixed(1)} MB');
+        } else {
+          onStatus
+              ?.call('Downloaded ${(written / 1024 / 1024).toStringAsFixed(1)} MB');
+        }
+
+        if (chunk.length >= chunkSize) {
+          shortReads = 0;
+          continue;
+        }
+        // A short read means the server is out of bytes. Trust it only when
+        // there is no announced size to contradict it — otherwise ask again
+        // rather than handing back a truncated file.
+        if (total == null || total <= 0 || written >= total) break;
+        if (++shortReads > 3) {
+          return bail('Only ${(written / 1024 / 1024).toStringAsFixed(1)} MB of '
+              '${(total / 1024 / 1024).toStringAsFixed(1)} MB arrived — try again');
+        }
       }
 
-      await raf.close();
+      await closeRaf();
       onStatus?.call('Download complete');
       onProgress?.call(1.0);
-      return filePath;
+      return file.path;
     } catch (e) {
-      debugPrint('downloadVideoFile error: $e');
-      return null;
+      debugPrint('[Download] id=${item.id} error: $e');
+      await closeRaf();
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+      return fail('Download failed: $e');
+    } finally {
+      await closeRaf();
     }
   }
 
@@ -2263,6 +3273,58 @@ class TelegramService extends ChangeNotifier {
   }
 }
 
+/// The three media tabs on the Telegram page. The service needs to know
+/// which one is asking for a batch so it advances only the filters that
+/// tab reads from, and which counts make up its total.
+enum TelegramTab { videos, photos, files }
+
+/// One `messages.search` filter the scroll-batched grid pages through.
+enum _PagedSource { photos, documents, music, voice, gifs, videos }
+
+extension _PagedSourceFilter on _PagedSource {
+  t.MessagesFilterBase get filter => switch (this) {
+        _PagedSource.photos => const t.InputMessagesFilterPhotos(),
+        _PagedSource.documents => const t.InputMessagesFilterDocument(),
+        _PagedSource.music => const t.InputMessagesFilterMusic(),
+        _PagedSource.voice => const t.InputMessagesFilterVoice(),
+        _PagedSource.gifs => const t.InputMessagesFilterGif(),
+        _PagedSource.videos => const t.InputMessagesFilterVideo(),
+      };
+}
+
+/// Where one media filter's scroll-batched walk has got to.
+class _PagedCursor {
+  /// Next `messages.search` offset; starts past any real message id so the
+  /// first page comes back newest-first.
+  int offsetId = 1 << 30;
+
+  /// Messages this filter has handed over across all of its batches.
+  int collected = 0;
+
+  /// Set once the server has nothing more (or the cap was reached); a
+  /// cursor that never got a page because its first attempt failed stays
+  /// un-exhausted so the tab's round-robin walks back into it.
+  bool exhausted = false;
+
+  /// Server total for this filter, captured from the first response that
+  /// carried a count.
+  int? count;
+}
+
+/// Result of a single `messages.search` page.
+class _SearchPage {
+  const _SearchPage(this.items, this.nextOffsetId, this.count);
+
+  /// Parsed messages from this page, newest first.
+  final List<SavedMessageItem> items;
+
+  /// Offset to continue from, or null when the filter is exhausted.
+  final int? nextOffsetId;
+
+  /// The server's total matching the filter, if the response carried one.
+  final int? count;
+}
+
 enum SavedMediaType { none, photo, video, document, audio }
 
 class SavedMessageItem {
@@ -2338,6 +3400,36 @@ class TelegramUploadVerdict {
 
   /// Confirmed deleted from Telegram.
   final Set<String> absent;
+}
+
+/// One connection an upload runs on.
+///
+/// [dedicated] marks a socket opened for this upload alone — its own seqno
+/// counter, so nothing a sibling upload sends can be sequenced against it.
+/// The service's own connection is wrapped with `dedicated: false`, where
+/// [_TelegramService_serialized] is what keeps two files from interleaving.
+class _UploadLink {
+  _UploadLink._({
+    required this.dedicated,
+    required tg.Client Function() client,
+    required this.reconnect,
+    required this.close,
+  }) : _clientFn = client;
+
+  /// Whether this link owns a socket of its own.
+  final bool dedicated;
+
+  final tg.Client Function() _clientFn;
+
+  /// Read fresh on every use: a reconnect swaps the client underneath, so a
+  /// captured reference would be pointing at a socket that is already closed.
+  tg.Client get client => _clientFn();
+
+  /// Replaces this link's socket (and only this link's).
+  final Future<void> Function() reconnect;
+
+  /// Closes the socket, if this link owns one.
+  final Future<void> Function() close;
 }
 
 /// Counting semaphore that hands its slot straight to the next waiter so the

@@ -201,11 +201,14 @@ void main() {
 
     test('two destinations on one asset share a single UUID', () async {
       final scheduler = UploadScheduler();
+      // One job per destination — the queue refuses a *second* job for a
+      // destination the file already has, so "two destinations" here means
+      // YouTube then Telegram.
       await scheduler.addJobs(
         [{'assetId': 'shared', 'title': '02 October 2026 15:30'}],
         'channel',
         'someone@example.com',
-        destination: UploadDestination.both,
+        destination: UploadDestination.youtube,
       );
       await scheduler.addJobs(
         [{'assetId': 'shared', 'title': '02 October 2026 15:31'}],
@@ -234,6 +237,122 @@ void main() {
       expect(MediaIndex.stripTag(job.taggedTitle), job.title);
     });
   });
+
+  group('storage safety', () {
+    test('a failed read blocks writes instead of overwriting the index',
+        () async {
+      final index = MediaIndex.instance;
+      final stored = jsonEncode({
+        'version': 1,
+        'entries': [
+          MediaIdentity(
+            uuid: 'u-existing',
+            shortTag: 'a1b2c3d4',
+            assetId: 'asset-existing',
+            title: 'Existing',
+          ).toJson(),
+        ],
+      });
+      vault[MediaIndex.storageKey] = stored;
+      FlutterSecureStoragePlatform.instance = _FailingReadStorage(vault);
+
+      await index.ensureLoaded();
+      expect(index.length, 0, reason: 'nothing could be read');
+      expect(index.writesBlocked, isTrue);
+
+      await index.resolveOrCreate(assetId: 'asset-new', title: 'New');
+      await index.flush();
+
+      expect(vault[MediaIndex.storageKey], stored,
+          reason: 'a save must never run over a blob that was not read');
+    });
+
+    test('an unparseable store is parked before anything writes over it',
+        () async {
+      const raw = 'not json at all';
+      vault[MediaIndex.storageKey] = raw;
+      final index = MediaIndex.instance;
+      index.resetForTest();
+      await index.ensureLoaded();
+      expect(index.length, 0);
+
+      await index.resolveOrCreate(assetId: 'asset-a', title: 'A');
+      await index.flush();
+
+      expect(vault['${MediaIndex.storageKey}_unreadable'], raw,
+          reason: 'the original bytes must survive the first save');
+      expect(vault[MediaIndex.storageKey], isNot(raw));
+    });
+
+    test('nothing is written while the first read is still in flight',
+        () async {
+      final index = MediaIndex.instance;
+      vault[MediaIndex.storageKey] = jsonEncode({
+        'version': 1,
+        'entries': [
+          MediaIdentity(uuid: 'u1', shortTag: 'a1b2c3d4', title: 'One')
+              .toJson(),
+        ],
+      });
+      final storage = _SlowReadStorage(vault);
+      FlutterSecureStoragePlatform.instance = storage;
+
+      final loading = index.ensureLoaded();
+      await index.resolveOrCreate(assetId: 'asset-two', title: 'Two');
+      await loading;
+      await index.flush();
+
+      expect(storage.writesDuringRead, isEmpty,
+          reason: 'a save issued while the read is in flight would write a '
+              'half-built index over the real one');
+      final saved =
+          jsonDecode(vault[MediaIndex.storageKey]!) as Map<String, dynamic>;
+      expect(saved['entries'], hasLength(2));
+    });
+  });
+}
+
+/// A vault whose reads throw — the way an unreadable keychain does.
+class _FailingReadStorage extends TestFlutterSecureStoragePlatform {
+  _FailingReadStorage(super.data);
+
+  @override
+  Future<String?> read({
+    required String key,
+    required Map<String, String> options,
+  }) async =>
+      throw StateError('keychain unavailable');
+}
+
+/// A vault whose first read is slow, so a write issued while it is still in
+/// flight can be told apart from one issued after it.
+class _SlowReadStorage extends TestFlutterSecureStoragePlatform {
+  _SlowReadStorage(super.data);
+
+  static const Duration _readDelay = Duration(milliseconds: 50);
+  bool readCompleted = false;
+  final List<String> writesDuringRead = <String>[];
+
+  @override
+  Future<String?> read({
+    required String key,
+    required Map<String, String> options,
+  }) async {
+    await Future<void>.delayed(_readDelay);
+    final value = data[key];
+    readCompleted = true;
+    return value;
+  }
+
+  @override
+  Future<void> write({
+    required String key,
+    required String value,
+    required Map<String, String> options,
+  }) async {
+    if (!readCompleted) writesDuringRead.add(key);
+    await super.write(key: key, value: value, options: options);
+  }
 }
 
 String _encodeQueue(UploadJob job) {

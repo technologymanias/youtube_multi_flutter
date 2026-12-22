@@ -6,6 +6,8 @@ import 'package:fluttertoast/fluttertoast.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import 'services/upload_cancel.dart';
+
 class YouTubeUploader {
   final String accessToken;
   final String selectedChannelId;
@@ -145,43 +147,100 @@ class YouTubeUploader {
     required String title,
     String description = '',
     required Function(double) onProgress,
+    bool Function()? shouldAbort,
+  }) =>
+      _resumable(
+        totalSize: videoBytes.length,
+        title: title,
+        description: description,
+        onProgress: onProgress,
+        shouldAbort: shouldAbort,
+        readChunk: (offset, length) async =>
+            videoBytes.sublist(offset, offset + length),
+      );
+
+  /// The same resumable upload, read straight off disk.
+  ///
+  /// This is what makes several uploads at once affordable: a slot holds one
+  /// 5 MB chunk rather than a whole video, so five in flight cost five
+  /// chunks of RAM instead of five films' worth — which is exactly what
+  /// used to force the concurrency setting down to a handful.
+  ///
+  /// [shouldAbort] is polled before each piece; when it answers yes the
+  /// upload throws [UploadCancelled] rather than starting another piece, so
+  /// a paused queue stops within one chunk instead of finishing the file.
+  Future<String?> uploadResumableFile({
+    required File file,
+    required String title,
+    String description = '',
+    required Function(double) onProgress,
+    bool Function()? shouldAbort,
   }) async {
-    final totalSize = videoBytes.length;
-
-    final initRes = await http.post(
-      Uri.parse(_uploadInitiationUrl),
-      headers: {
-        'Authorization': 'Bearer $accessToken',
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Type': 'video/*',
-        'X-Upload-Content-Length': totalSize.toString(),
-      },
-      body: jsonEncode({
-        'snippet': {
-          'title': title,
-          'description': description,
-          if (selectedChannelId.isNotEmpty) 'channelId': selectedChannelId,
+    final totalSize = await file.length();
+    final raf = file.openSync(mode: FileMode.read);
+    try {
+      return await _resumable(
+        totalSize: totalSize,
+        title: title,
+        description: description,
+        onProgress: onProgress,
+        shouldAbort: shouldAbort,
+        readChunk: (offset, length) async {
+          raf.setPositionSync(offset);
+          return raf.readSync(length);
         },
-        'status': {'privacyStatus': 'private'},
-      }),
+      );
+    } finally {
+      raf.closeSync();
+    }
+  }
+
+  /// One resumable session: initiate, then push fixed-size pieces until the
+  /// server answers with the video id. [readChunk] is the only difference
+  /// between the in-memory and on-disk callers; [shouldAbort] is the pause
+  /// switch, checked only *between* requests so a piece in flight always
+  /// lands whole.
+  ///
+  /// Every response is classified instead of being retried blindly: 5xx/429/
+  /// 408 and network faults back off (honouring `Retry-After`), a vanished
+  /// session (404/410) re-initiates and restarts the file, and an ordinary
+  /// 4xx — a bad token, a rejected title, a quota refusal — fails at once so
+  /// the caller can refresh the credential rather than burn five attempts on
+  /// an answer that will never change.
+  Future<String?> _resumable({
+    required int totalSize,
+    required String title,
+    required String description,
+    required Function(double) onProgress,
+    bool Function()? shouldAbort,
+    required Future<List<int>> Function(int offset, int length) readChunk,
+  }) async {
+    void checkAbort() {
+      if (shouldAbort?.call() == true) throw const UploadCancelled();
+    }
+
+    checkAbort(); // never even open a session for a queue that is paused
+    var uploadUrl = await _initiateSession(
+      totalSize: totalSize,
+      title: title,
+      description: description,
+      shouldAbort: shouldAbort,
     );
-
-    if (initRes.statusCode != 200) throw Exception('Failed to initiate upload: ${initRes.body}');
-
-    final uploadUrl = initRes.headers['location'];
-    if (uploadUrl == null) throw Exception('Upload session URL not returned');
 
     int offset = 0;
     int retries = 0;
+    int sessionRestarts = 0;
 
     while (offset < totalSize) {
+      checkAbort(); // between pieces: a paused queue never starts another
       final end = (offset + _chunkSize) > totalSize ? totalSize : (offset + _chunkSize);
-      final chunk = videoBytes.sublist(offset, end);
+      final chunk = await readChunk(offset, end - offset);
       final chunkLength = chunk.length;
       final rangeHeader = 'bytes $offset-${offset + chunkLength - 1}/$totalSize';
 
+      http.Response uploadRes;
       try {
-        final uploadRes = await http.put(
+        uploadRes = await http.put(
           Uri.parse(uploadUrl),
           headers: {
             'Authorization': 'Bearer $accessToken',
@@ -190,26 +249,199 @@ class YouTubeUploader {
             'Content-Range': rangeHeader,
           },
           body: chunk,
-        );
-
-        if (uploadRes.statusCode == 200 || uploadRes.statusCode == 201) {
-          final resBody = jsonDecode(uploadRes.body);
-          return resBody['id'];
-        } else if (uploadRes.statusCode == 308) {
-          offset += chunkLength;
-          onProgress(offset / totalSize);
-          retries = 0;
-        } else {
-          throw Exception('Unexpected status code: ${uploadRes.statusCode}');
-        }
-      } catch (e) {
+        ).timeout(const Duration(seconds: 180));
+      } on UploadCancelled {
+        rethrow;
+      } catch (_) {
+        // Socket dropped, DNS hiccup, stalled read — none of which say
+        // anything about the session, so the same piece goes out again.
         retries++;
         if (retries >= _maxRetries) rethrow;
-        await Future.delayed(Duration(seconds: 2 * retries));
+        await _backoff(retries, shouldAbort: shouldAbort);
+        continue;
       }
+
+      final code = uploadRes.statusCode;
+      if (code == 200 || code == 201) return _videoIdOrNull(uploadRes);
+
+      if (code == 308) {
+        offset += chunkLength;
+        // YouTube reports how many bytes it actually holds; when a response
+        // was lost in flight we can be behind that number, and the next
+        // Content-Range must start where the server says, not where we think.
+        final stored = _storedBytes(uploadRes);
+        if (stored != null && stored > offset && stored <= totalSize) {
+          offset = stored;
+        }
+        onProgress(offset / totalSize);
+        retries = 0;
+        continue;
+      }
+
+      if (code == 404 || code == 410) {
+        // The resumable session is gone (idle too long, or recycled while
+        // the app was backgrounded). A new session only accepts byte 0, so
+        // the file starts over — but only a couple of times, or a server
+        // that keeps expiring sessions would loop forever.
+        if (++sessionRestarts > 2) {
+          throw Exception('Upload session expired repeatedly: ${_describe(uploadRes)}');
+        }
+        checkAbort();
+        uploadUrl = await _initiateSession(
+          totalSize: totalSize,
+          title: title,
+          description: description,
+          shouldAbort: shouldAbort,
+        );
+        offset = 0;
+        retries = 0;
+        onProgress(0);
+        continue;
+      }
+
+      if (_isRetryable(code)) {
+        retries++;
+        if (retries >= _maxRetries) {
+          throw Exception('Upload failed after $retries attempts: ${_describe(uploadRes)}');
+        }
+        await _backoff(retries, response: uploadRes, shouldAbort: shouldAbort);
+        continue;
+      }
+
+      // 400/401/403 and friends: the answer is about *this* request, not
+      // about timing. Surface it immediately — the queue page recognises an
+      // auth failure and retries once with a refreshed token.
+      throw Exception('Upload failed: ${_describe(uploadRes)}');
     }
 
-    throw Exception('Upload failed after maximum retries');
+    return null;
+  }
+
+  /// Opens the resumable session, retrying only the failures that a wait can
+  /// fix. A 4xx here (bad scope, rejected snippet, quota) is thrown straight
+  /// through with a body short enough to read in a log line.
+  Future<String> _initiateSession({
+    required int totalSize,
+    required String title,
+    required String description,
+    bool Function()? shouldAbort,
+  }) async {
+    for (var attempt = 0;; attempt++) {
+      final http.Response initRes;
+      try {
+        initRes = await http.post(
+          Uri.parse(_uploadInitiationUrl),
+          headers: {
+            'Authorization': 'Bearer $accessToken',
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Type': 'video/*',
+            'X-Upload-Content-Length': totalSize.toString(),
+          },
+          body: jsonEncode({
+            'snippet': {
+              'title': title,
+              'description': description,
+              if (selectedChannelId.isNotEmpty) 'channelId': selectedChannelId,
+            },
+            'status': {'privacyStatus': 'private'},
+          }),
+        ).timeout(const Duration(seconds: 60));
+      } catch (e) {
+        if (attempt + 1 >= _maxRetries) rethrow;
+        await _backoff(attempt + 1, shouldAbort: shouldAbort);
+        continue;
+      }
+
+      if (initRes.statusCode == 200) {
+        final uploadUrl = initRes.headers['location'];
+        if (uploadUrl == null) throw Exception('Upload session URL not returned');
+        return uploadUrl;
+      }
+
+      if (_isRetryable(initRes.statusCode) && attempt + 1 < _maxRetries) {
+        await _backoff(attempt + 1, response: initRes, shouldAbort: shouldAbort);
+        continue;
+      }
+      throw Exception('Failed to initiate upload: ${_describe(initRes)}');
+    }
+  }
+
+  /// Whether the wait-then-try-again class: throttling, timeouts and server
+  /// faults. Everything else (400/401/403/404 on initiation) is an answer
+  /// about the request itself and never improves by repeating it.
+  static bool _isRetryable(int status) =>
+      status == 408 || status == 429 || status >= 500;
+
+  /// Waits before the next attempt, preferring the server's `Retry-After`
+  /// over our own backoff and capping the pause so one slow response cannot
+  /// strand a slot for minutes. The wait is sliced so a queue that is paused
+  /// or cancelled stops inside half a second instead of at the end of it.
+  Future<void> _backoff(
+    int attempt, {
+    http.Response? response,
+    bool Function()? shouldAbort,
+  }) async {
+    final hint = response == null ? null : _retryAfterSeconds(response);
+    var seconds = hint ?? 2 * attempt;
+    if (seconds < 1) seconds = 1;
+    if (seconds > 60) seconds = 60;
+    final until = DateTime.now().add(Duration(seconds: seconds));
+    while (DateTime.now().isBefore(until)) {
+      if (shouldAbort?.call() == true) return;
+      await Future.delayed(const Duration(milliseconds: 500));
+    }
+  }
+
+  /// `Retry-After` as delta-seconds; Google sends it that way on 429/503, and
+  /// the HTTP-date form is accepted too in case a front proxy adds it.
+  static int? _retryAfterSeconds(http.Response res) {
+    final raw = res.headers['retry-after']?.trim();
+    if (raw == null || raw.isEmpty) return null;
+    final secs = int.tryParse(raw);
+    if (secs != null) return secs < 0 ? null : secs;
+    final when = DateTime.tryParse(raw);
+    if (when == null) return null;
+    final delta = when.difference(DateTime.now()).inSeconds;
+    return delta < 0 ? null : delta;
+  }
+
+  /// How many bytes the server says it holds, from a 308's `Range` header
+  /// (`bytes=0-5242879`), or null when the header is absent/unparsable.
+  static int? _storedBytes(http.Response res) {
+    final raw = res.headers['range']?.trim();
+    if (raw == null) return null;
+    final match = RegExp(r'^bytes=0-(\d+)$').firstMatch(raw);
+    if (match == null) return null;
+    return int.tryParse(match.group(1)!);
+  }
+
+  /// The video id out of a completed (200/201) body.
+  ///
+  /// The real answer is a small JSON document, but anything on the path can
+  /// substitute a page of HTML — and a finished upload must not be reported
+  /// as a failure because `jsonDecode` choked on it, so the id is also
+  /// hunted for textually before giving up. Null means "uploaded, but the
+  /// id is not recoverable", which the queue records as a completion.
+  static String? _videoIdOrNull(http.Response res) {
+    try {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map) {
+        final id = decoded['id'];
+        if (id is String && id.isNotEmpty) return id;
+      }
+    } catch (_) {
+      // fall through to the textual search
+    }
+    final match = RegExp(r'"id"\s*:\s*"([A-Za-z0-9_-]{6,})"').firstMatch(res.body);
+    return match?.group(1);
+  }
+
+  /// A one-screen digest of a failed response: status first, then enough of
+  /// the body to identify the error, never the whole thing (YouTube error
+  /// pages carry request ids and stack-ish blobs nobody needs on screen).
+  static String _describe(http.Response res) {
+    final body = res.body.length > 300 ? '${res.body.substring(0, 300)}…' : res.body;
+    return '${res.statusCode} $body';
   }
 
   /// Quota cost of one [updateVideoTitle] (YouTube charges 50 units for any

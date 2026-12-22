@@ -49,12 +49,20 @@ class YoutubeBrowserPage extends StatefulWidget {
 
   final FolderStore? folderStore;
 
+  /// Whether this copy is the page actually on screen.
+  ///
+  /// The shell mounts every PageView neighbor within scroll-cache range, so
+  /// the first [YoutubeBrowserPage]-side network fetch waits for this to be
+  /// true instead of firing just because the user swiped near the tab.
+  final bool active;
+
   const YoutubeBrowserPage({
     Key? key,
     required this.accountManager,
     required this.localVideoTitles,
     this.resolveLocalAssetId,
     this.folderStore,
+    this.active = true,
   }) : super(key: key);
 
   @override
@@ -71,7 +79,12 @@ class _YoutubeBrowserPageState extends State<YoutubeBrowserPage> with AutomaticK
   final _searchCtrl = TextEditingController();
   final Set<String> _selectedIds = {};
 
-  /// assetId -> device thumbnail bytes (memoized so FutureBuilders are stable).
+  /// assetId -> device thumbnail bytes (memoized so FutureBuilders are
+  /// stable), capped like the queue page's picker cache: each entry holds
+  /// a decoded ~480×270 frame for the life of the page and the grid can
+  /// scroll past every video with a local copy. Insertion-ordered, so the
+  /// front is the least recently used — a hit re-inserts to refresh its
+  /// age. See [_maxLocalThumbCache].
   final Map<String, Future<Uint8List?>> _localThumbCache = {};
 
   /// Thumb URLs that already returned an error this session, so cells stop
@@ -81,10 +94,31 @@ class _YoutubeBrowserPageState extends State<YoutubeBrowserPage> with AutomaticK
   /// Folder the grid is filtered to, or `null` for everything.
   String? _selectedFolderId;
 
+  /// Whether the first listing request has been made.
+  ///
+  /// Kept separate from [YoutubeBrowserPage.active] so a copy that is built,
+  /// passed over and only later shown still fetches exactly once.
+  bool _fetchedOnce = false;
+
   @override
   void initState() {
     super.initState();
     widget.folderStore?.addListener(_onFoldersChanged);
+    if (widget.active) _fetchOnce();
+  }
+
+  @override
+  void didUpdateWidget(covariant YoutubeBrowserPage old) {
+    super.didUpdateWidget(old);
+    if (widget.active && !old.active) _fetchOnce();
+  }
+
+  /// The deferred first load. Construction alone never starts it: the shell
+  /// builds every PageView neighbor within scroll-cache range, so swiping
+  /// past this tab used to fire a network request the user never asked for.
+  void _fetchOnce() {
+    if (_fetchedOnce) return;
+    _fetchedOnce = true;
     _fetchVideos();
   }
 
@@ -257,16 +291,33 @@ class _YoutubeBrowserPageState extends State<YoutubeBrowserPage> with AutomaticK
     return null;
   }
 
-  Future<Uint8List?> _localThumb(String assetId) =>
-      _localThumbCache.putIfAbsent(assetId, () async {
-        try {
-          final asset = await AssetEntity.fromId(assetId);
-          if (asset == null) return null;
-          return await asset.thumbnailDataWithSize(const ThumbnailSize(480, 270));
-        } catch (_) {
-          return null;
-        }
-      });
+  /// Entries past this fall off the front of [_localThumbCache]; well
+  /// beyond a screenful of the grid, so no visible cell is evicted.
+  static const int _maxLocalThumbCache = 200;
+
+  Future<Uint8List?> _localThumb(String assetId) {
+    final cached = _localThumbCache.remove(assetId);
+    if (cached != null) {
+      _localThumbCache[assetId] = cached;
+      return cached;
+    }
+    final fresh = _loadLocalThumb(assetId);
+    _localThumbCache[assetId] = fresh;
+    if (_localThumbCache.length > _maxLocalThumbCache) {
+      _localThumbCache.remove(_localThumbCache.keys.first);
+    }
+    return fresh;
+  }
+
+  Future<Uint8List?> _loadLocalThumb(String assetId) async {
+    try {
+      final asset = await AssetEntity.fromId(assetId);
+      if (asset == null) return null;
+      return await asset.thumbnailDataWithSize(const ThumbnailSize(480, 270));
+    } catch (_) {
+      return null;
+    }
+  }
 
   List<String> _thumbUrls(YoutubeVideoInfo v) {
     final urls = <String>[

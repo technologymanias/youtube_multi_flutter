@@ -36,6 +36,24 @@ class _StatsPageState extends State<StatsPage> with AutomaticKeepAliveClientMixi
   int _historyFilter = 0;
   static const int _pageSize = 10;
 
+  /// Memo for the chart buckets computed in [build].
+  ///
+  /// The shell rebuilds Home on every scheduler notification — several
+  /// times a second while uploads run — and bucketing walks every
+  /// completed job once per bucket each time. All five inputs are checked
+  /// before recomputing: the scheduler hands out the same completed-list
+  /// instance until the queue changes (its own memo is cleared on
+  /// notification), so list identity is the change detector for the data,
+  /// and range/channel/account/day are the rest.
+  List<UploadJob>? _chartSource;
+  _ChartRange? _chartRangeKey;
+  String? _chartChannelKey;
+  String? _chartAccountKey;
+  String? _chartDayKey;
+  Map<String, int> _chartData = const {};
+  String _chartLabel = '';
+  int _chartMax = 0;
+
   @override
   void initState() {
     super.initState();
@@ -317,27 +335,35 @@ class _StatsPageState extends State<StatsPage> with AutomaticKeepAliveClientMixi
     if (!result.ok) {
       return '${target.label}: ${result.error} ($time)';
     }
-    if (result.added == 0) {
-      return result.skipped == 0
-          ? '${target.label}: nothing to queue ($time)'
-          : '${target.label}: all ${result.skipped} already uploaded ($time)';
+    // `skipped` also carries the assets the YouTube cap held back, so the
+    // two must be told apart: held-back work has *not* gone up, and calling
+    // it "already uploaded" would be the one lie this line must never tell.
+    final uploaded = result.skipped - result.heldBack;
+    final parts = <String>[
+      if (result.added > 0) 'queued ${result.added}',
+      if (uploaded > 0) '$uploaded already uploaded',
+      if (result.heldBack > 0)
+        '${result.heldBack} waiting — YouTube keeps 5 days queued at a time',
+    ];
+    if (parts.isEmpty) {
+      return '${target.label}: nothing to queue ($time)';
     }
-    return '${target.label}: queued ${result.added}'
-        '${result.skipped > 0 ? ', ${result.skipped} already uploaded' : ''}'
-        ' ($time)';
+    return '${target.label}: ${parts.join(', ')} ($time)';
   }
 
-  /// One row of the category card: the label, an explicit ON/OFF reading and
-  /// the switch itself. Switching on kicks off that category immediately
-  /// (unless a pass is already running, which the row shows as a spinner);
-  /// switching off simply means the next automatic pass skips it.
+  /// One row of the category card: the label, an explicit ON/OFF reading,
+  /// the switch itself, and underneath the two numbers this card exists to
+  /// answer — how many local files are already up and how many are still
+  /// waiting. Switching on kicks off that category immediately (unless a
+  /// pass is already running, which the row shows as a spinner); switching
+  /// off simply means the next automatic pass skips it.
   Widget _syncToggle(
       MasterSync sync, SyncTarget target, IconData icon, Color color) {
     final on = sync.targetEnabled(target);
     final busy = sync.runningTarget == target;
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
         color: Colors.grey[850],
         borderRadius: BorderRadius.circular(8),
@@ -345,74 +371,121 @@ class _StatsPageState extends State<StatsPage> with AutomaticKeepAliveClientMixi
           color: on ? color.withValues(alpha: 0.45) : Colors.grey[800]!,
         ),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          busy
-              ? const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2))
-              : Icon(icon, size: 16, color: on ? color : Colors.grey[600]),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(target.label,
-                style: TextStyle(
-                    color: on ? Colors.grey[200] : Colors.grey[600],
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600)),
+          Row(
+            children: [
+              busy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : Icon(icon, size: 16, color: on ? color : Colors.grey[600]),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(target.label,
+                    style: TextStyle(
+                        color: on ? Colors.grey[200] : Colors.grey[600],
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600)),
+              ),
+              Text(on ? 'ON' : 'OFF',
+                  style: TextStyle(
+                      color: on ? Colors.green : Colors.grey[600],
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold)),
+              Switch(
+                value: on,
+                activeThumbColor: color,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                // Same rule as the master switch: the state is saved either
+                // way, so the toggle must work while another pass is running.
+                onChanged: (value) async {
+                  await sync.setTargetEnabled(target, value);
+                  // Turning a category on is the old "sync now" button:
+                  // queue what is missing straight away instead of waiting
+                  // for the next automatic pass. One pass at a time, though —
+                  // while another is going, the next pass takes it on.
+                  if (value && !sync.running) await sync.syncTarget(target);
+                },
+              ),
+            ],
           ),
-          Text(on ? 'ON' : 'OFF',
-              style: TextStyle(
-                  color: on ? Colors.green : Colors.grey[600],
-                  fontSize: 11,
-                  fontWeight: FontWeight.bold)),
-          Switch(
-            value: on,
-            activeThumbColor: color,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            // Same rule as the master switch: the state is saved either
-            // way, so the toggle must work while another pass is running.
-            onChanged: (value) async {
-              await sync.setTargetEnabled(target, value);
-              // Turning a category on is the old "sync now" button:
-              // queue what is missing straight away instead of waiting
-              // for the next automatic pass. One pass at a time, though —
-              // while another is going, the next pass takes it on.
-              if (value && !sync.running) await sync.syncTarget(target);
-            },
-          ),
+          const SizedBox(height: 2),
+          _syncCountLine(sync.countsFor(target), sync.counting),
         ],
       ),
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    super.build(context);
-    final acct = widget.accountManager.currentAccount;
-    final ch = widget.accountManager.selectedChannel;
-    final email = acct?.email;
-    // Every number on this page answers for the account in view: the
-    // signed-in Google account owns the YouTube channels, and the
-    // signed-in Telegram number owns its own uploads. Jobs recorded before
-    // the app knew who uploaded them carry no id and stay visible for the
-    // account that is signed in now.
-    final completed = widget.scheduler.completedJobs
-        .where((j) => UploadScheduler.belongsToAccount(j, email))
-        .toList();
-    final failed = widget.scheduler.failedJobs
-        .where((j) => UploadScheduler.belongsToAccount(j, email))
-        .toList();
+  /// Where one category stands: how many local files already reached its
+  /// destination, and how many are still waiting to.
+  ///
+  /// Unknown is drawn as `—` and never as `0/0`: a category that has not
+  /// been scanned yet (permission refused, first pass still running) would
+  /// otherwise read as "everything is uploaded", which is the exact
+  /// opposite of "we were not allowed to look".
+  Widget _syncCountLine(SyncCategoryCounts? counts, bool counting) {
+    if (counts == null) {
+      return Row(
+        children: [
+          counting
+              ? const SizedBox(
+                  width: 10,
+                  height: 10,
+                  child: CircularProgressIndicator(strokeWidth: 1.5))
+              : const Icon(Icons.help_outline, size: 11, color: Colors.grey),
+          const SizedBox(width: 5),
+          Text(
+            counting ? 'Counting local files…' : 'Not counted yet',
+            style: TextStyle(color: Colors.grey[600], fontSize: 10),
+          ),
+        ],
+      );
+    }
+    return Row(
+      children: [
+        const Icon(Icons.cloud_done, size: 11, color: Colors.green),
+        const SizedBox(width: 3),
+        Text('${counts.uploaded}',
+            style: const TextStyle(
+                color: Colors.green, fontSize: 11, fontWeight: FontWeight.bold)),
+        const SizedBox(width: 3),
+        Text('uploaded', style: TextStyle(color: Colors.grey[500], fontSize: 10)),
+        const SizedBox(width: 12),
+        const Icon(Icons.hourglass_empty, size: 11, color: Colors.orange),
+        const SizedBox(width: 3),
+        Text('${counts.pending}',
+            style: const TextStyle(
+                color: Colors.orange, fontSize: 11, fontWeight: FontWeight.bold)),
+        const SizedBox(width: 3),
+        Text('pending', style: TextStyle(color: Colors.grey[500], fontSize: 10)),
+        const Spacer(),
+        if (counting)
+          const SizedBox(
+              width: 10,
+              height: 10,
+              child: CircularProgressIndicator(strokeWidth: 1.5)),
+      ],
+    );
+  }
 
-    // Compute chart stats based on selected range
+  /// Fills the chart memo ([_chartData], [_chartLabel], [_chartMax]) for
+  /// [completed] under the current [_chartRange] and [channelId].
+  ///
+  /// Called from [build] only when one of the memo's inputs moved; [today]
+  /// is passed in so the day buckets cannot go stale across midnight
+  /// without the check noticing.
+  void _computeChart(List<UploadJob> completed, String? channelId,
+      DateTime today) {
     final chartData = <String, int>{};
-    final today = DateTime.now();
     String label;
 
     // The chart follows the selected channel — the 15-a-day budget and the
     // history behind it are per channel, not per device.
     final channelCompleted = completed
-        .where((j) => UploadScheduler.belongsToChannel(j, ch?.id))
+        .where((j) => UploadScheduler.belongsToChannel(j, channelId))
         .toList();
 
     switch (_chartRange) {
@@ -463,6 +536,51 @@ class _StatsPageState extends State<StatsPage> with AutomaticKeepAliveClientMixi
     for (final v in chartData.values) {
       if (v > maxVal) maxVal = v;
     }
+    _chartData = chartData;
+    _chartLabel = label;
+    _chartMax = maxVal;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final acct = widget.accountManager.currentAccount;
+    final ch = widget.accountManager.selectedChannel;
+    final email = acct?.email;
+    // Every number on this page answers for the account in view: the
+    // signed-in Google account owns the YouTube channels, and the
+    // signed-in Telegram number owns its own uploads. Jobs recorded before
+    // the app knew who uploaded them carry no id and stay visible for the
+    // account that is signed in now.
+    final allCompleted = widget.scheduler.completedJobs;
+    final completed = allCompleted
+        .where((j) => UploadScheduler.belongsToAccount(j, email))
+        .toList();
+    final failed = widget.scheduler.failedJobs
+        .where((j) => UploadScheduler.belongsToAccount(j, email))
+        .toList();
+
+    // Chart buckets are memoized (see [_computeChart]): recomputing them
+    // on every one of the shell's frequent rebuilds was most of what made
+    // this page expensive. The day key is part of the input so buckets
+    // still roll over at midnight even if nothing else notifies.
+    final today = DateTime.now();
+    final dayKey = today.toIso8601String().substring(0, 10);
+    if (!identical(_chartSource, allCompleted) ||
+        _chartRangeKey != _chartRange ||
+        _chartChannelKey != ch?.id ||
+        _chartAccountKey != email ||
+        _chartDayKey != dayKey) {
+      _chartSource = allCompleted;
+      _chartRangeKey = _chartRange;
+      _chartChannelKey = ch?.id;
+      _chartAccountKey = email;
+      _chartDayKey = dayKey;
+      _computeChart(completed, ch?.id, today);
+    }
+    final chartData = _chartData;
+    final label = _chartLabel;
+    final maxVal = _chartMax;
 
     final ytToday = widget.scheduler.todayYoutubeCountForChannel(ch?.id);
     final tgToday = widget.scheduler
@@ -758,68 +876,12 @@ class _StatsPageState extends State<StatsPage> with AutomaticKeepAliveClientMixi
           ),
           const SizedBox(height: 24),
 
-          // Scheduled by date
-          if (widget.scheduler.scheduledByDateForChannel(ch?.id).isNotEmpty) ...[
-            Text('Scheduled', style: TextStyle(color: Colors.grey[400], fontSize: 13, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 8),
-            ...widget.scheduler.scheduledByDateForChannel(ch?.id).entries.map((entry) {
-              final date = DateTime.tryParse(entry.key);
-              final label = date != null ? DateFormat('MMM d, yyyy').format(date) : entry.key;
-              return Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.grey[900],
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(Icons.schedule, color: Colors.blueGrey, size: 16),
-                        const SizedBox(width: 6),
-                        Text(label,
-                            style: TextStyle(color: Colors.blueGrey[200], fontSize: 12, fontWeight: FontWeight.w600)),
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: Colors.blueGrey[800],
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text('${entry.value.length}',
-                              style: const TextStyle(color: Colors.white, fontSize: 10)),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    ...entry.value.take(5).map((job) => Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.video_file, color: Colors.white38, size: 14),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(job.displayName,
-                                style: TextStyle(color: Colors.grey[400], fontSize: 11),
-                                overflow: TextOverflow.ellipsis),
-                          ),
-                        ],
-                      ),
-                    )),
-                    if (entry.value.length > 5)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Text('+${entry.value.length - 5} more',
-                            style: TextStyle(color: Colors.grey[600], fontSize: 10)),
-                      ),
-                  ],
-                ),
-              );
-            }),
-            const SizedBox(height: 24),
-          ],
+          // Scheduled work deliberately does not live here any more. It
+          // moved to the Queue page, paginated one day per page: the plan
+          // is acted on there (a "run now" button per row, the day it
+          // belongs to in view), and a Home card could only ever show the
+          // first five rows of something that runs for days.
+          const SizedBox(height: 8),
 
           // Upload history tabs
           Row(

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, debugPrint;
 import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -11,6 +11,9 @@ import 'package:intl/intl.dart';
 import 'main.dart';
 import 'youtube_uploader.dart';
 import 'video_picker.dart';
+import 'services/account_manager.dart';
+import 'services/media_index.dart';
+import 'services/upload_scheduler.dart';
 
 class MultiVideoPickerUploadPage extends StatefulWidget {
   final String? accessToken;
@@ -19,6 +22,12 @@ class MultiVideoPickerUploadPage extends StatefulWidget {
   final String userEmail;
   final String userPhotoUrl;
 
+  /// The shared queue. Picks made here are handed to it rather than uploaded
+  /// inline, so every video gets a UUID and wears the same `[a1b2c3d4]` tag on
+  /// its YouTube title as one queued from the status page.
+  final UploadScheduler scheduler;
+  final AccountManager accountManager;
+
   const MultiVideoPickerUploadPage({
     Key? key,
     this.accessToken,
@@ -26,6 +35,8 @@ class MultiVideoPickerUploadPage extends StatefulWidget {
     this.userDisplayName = '',
     this.userEmail = '',
     this.userPhotoUrl = '',
+    required this.scheduler,
+    required this.accountManager,
   }) : super(key: key);
 
   @override
@@ -53,15 +64,36 @@ class _MultiVideoPickerUploadPageState extends State<MultiVideoPickerUploadPage>
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
+    // The index learns about a finished upload while this page is open — the
+    // "On YouTube" badge must follow it, not stay frozen at what load saw.
+    MediaIndex.instance.addListener(_onIndexChanged);
     _initPrefsAndVideos();
   }
 
   @override
   void dispose() {
     _isDisposed = true;
+    MediaIndex.instance.removeListener(_onIndexChanged);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onIndexChanged() {
+    if (!mounted) return;
+    setState(_mergeUploadedFromIndex);
+  }
+
+  /// Union the stored id set with what the media index has actually seen go
+  /// up — the index is the same authority the UUID scan reads, so a video
+  /// queued from anywhere in the app shows as uploaded here too.
+  void _mergeUploadedFromIndex() {
+    for (final e in MediaIndex.instance.entries) {
+      if (e.assetId == null || e.assetId!.isEmpty) continue;
+      if (e.youtubeVideoId != null && e.youtubeVideoId!.isNotEmpty) {
+        _uploadedVideoIds.add(e.assetId!);
+      }
+    }
   }
 
   Future<void> _initPrefsAndVideos() async {
@@ -74,6 +106,8 @@ class _MultiVideoPickerUploadPageState extends State<MultiVideoPickerUploadPage>
       _uploadDates = (jsonDecode(datesJson) as List).cast<String>();
     }
     _todayUploadCount = _computeTodayCount();
+    await MediaIndex.instance.ensureLoaded();
+    _mergeUploadedFromIndex();
     if (!kIsWeb) {
       await _fetchVideos();
       unawaited(_fetchYoutubeUploads());
@@ -180,6 +214,11 @@ class _MultiVideoPickerUploadPageState extends State<MultiVideoPickerUploadPage>
     final id = video.id;
     if (_uploadedVideoIds.contains(id)) return true;
 
+    // The media index is the same authority the UUID scan reads: if it has a
+    // video id for this asset, the file went out — from any page of the app.
+    final identity = MediaIndex.instance.byAssetId(id);
+    if (identity?.youtubeVideoId?.isNotEmpty ?? false) return true;
+
     final title = _videoTitleFor(video);
     return title != null && _youtubeVideoTitles.contains(title);
   }
@@ -231,6 +270,23 @@ class _MultiVideoPickerUploadPageState extends State<MultiVideoPickerUploadPage>
     ));
   }
 
+  /// The identity whose short tag should label [name] on the web path.
+  ///
+  /// Re-uses whatever the index already knows about that file (the UUID
+  /// scan's "stored id / filename" rules); only an unknown name mints a fresh
+  /// id, and a storage failure means no tag rather than a failed upload.
+  Future<MediaIdentity?> _identityForFileName(String name) async {
+    try {
+      final existing = MediaIndex.instance.byTitle(name);
+      if (existing != null) return existing;
+      return await MediaIndex.instance
+          .resolveOrCreate(title: name, fileName: name);
+    } catch (e) {
+      debugPrint('[Library] could not resolve a UUID for $name: $e');
+      return null;
+    }
+  }
+
   Future<void> _uploadSelectedVideosWeb() async {
     if (widget.accessToken == null) return;
     setState(() => _loading = true);
@@ -254,15 +310,34 @@ class _MultiVideoPickerUploadPageState extends State<MultiVideoPickerUploadPage>
       _uploadStatusNotifiers.putIfAbsent(name, () => ValueNotifier<String>('Uploading...'));
 
       try {
+        // The web path cannot go through the queue (there is no asset id or
+        // file path to upload from), so it attaches the UUID itself — the same
+        // short tag the queue's `_assignUuid` would have picked.
+        final identity = await _identityForFileName(name);
         final videoId = await uploader.uploadResumable(
           videoBytes: bytes,
-          title: name,
+          title: MediaIndex.fitTitle(name, identity?.shortTag),
           description: 'Uploaded via Flutter web app',
           onProgress: (progress) => _uploadProgressNotifiers[name]?.value = progress,
         );
 
         if (videoId != null) {
           _uploadStatusNotifiers[name]?.value = 'Uploaded';
+          if (identity != null) {
+            // Record the remote id so the UUID scan matches this upload on
+            // "stored video id" instead of having to re-guess it. Never at
+            // the cost of the status: the upload already happened.
+            try {
+              await MediaIndex.instance.link(
+                uuid: identity.uuid,
+                youtubeVideoId: videoId,
+                fileName: name,
+              );
+              await MediaIndex.instance.flush();
+            } catch (e) {
+              debugPrint('[Library] could not record $videoId: $e');
+            }
+          }
         } else {
           _uploadStatusNotifiers[name]?.value = 'Failed';
         }
@@ -274,61 +349,90 @@ class _MultiVideoPickerUploadPageState extends State<MultiVideoPickerUploadPage>
     setState(() => _loading = false);
   }
 
+  /// Hands the selection to the shared queue instead of uploading inline.
+  ///
+  /// The queue is the only path that stamps a UUID on a job
+  /// (`UploadScheduler.addJobs` → `_assignUuid`), so a video picked here ends
+  /// up carrying the same `[a1b2c3d4]` tag on its YouTube title as one picked
+  /// on the status page — and the same id it would wear if it later goes to
+  /// Telegram.
   Future<void> _uploadSelectedVideos() async {
-    if (widget.accessToken == null) {
-      _showSnackBar('No access token. Please sign in again.');
-      return;
-    }
     if (_selectedVideos.isEmpty) {
       _showSnackBar('Select at least one video first.');
       return;
     }
+    final channelId = widget.accountManager.selectedChannelId;
+    if (channelId.isEmpty) {
+      _showSnackBar('Choose an upload channel first.');
+      return;
+    }
     setState(() => _loading = true);
 
-    final channelId = widget.channelId ?? '';
-    final uploader = YouTubeUploader(widget.accessToken!, selectedChannelId: channelId);
-
-    for (final asset in _selectedVideos) {
-      if (_uploadedVideoIds.contains(asset.id)) continue;
-
-      _initNotifiersForVideo(asset.id);
-      _uploadStatusNotifiers[asset.id]?.value = 'Uploading...';
-      _uploadProgressNotifiers[asset.id]?.value = 0;
-
-      final file = await asset.file;
-      if (file == null) {
-        _uploadStatusNotifiers[asset.id]?.value = 'Failed (No file)';
-        continue;
-      }
-
-      final name = file.path.split('/').last;
-      final bytes = await file.readAsBytes();
-
-      try {
-        final videoId = await uploader.uploadResumable(
-          videoBytes: bytes,
-          title: name,
-          description: 'Uploaded via Flutter app',
-          onProgress: (progress) => _uploadProgressNotifiers[asset.id]?.value = progress,
-        );
-
-        if (videoId != null) {
-          _uploadStatusNotifiers[asset.id]?.value = 'Uploaded';
-          _uploadedVideoIds.add(asset.id);
-await _storage.write(key: 'uploadedVideoIds', value: jsonEncode(_uploadedVideoIds.toList()));
-          await _recordUpload();
-        } else {
-          _uploadStatusNotifiers[asset.id]?.value = 'Failed';
+    try {
+      final titleFmt = DateFormat('dd MMMM yyyy HH:mm');
+      final targets =
+          _selectedVideos.where((v) => !_isOnYoutube(v)).toList();
+      final entries = <Map<String, String>>[];
+      for (final asset in targets) {
+        // The name only — `await asset.file` exports a full-size copy into
+        // the app's tmp for every pick, which is how a big queue grows the
+        // container by gigabytes. The path is resolved when the job runs.
+        String? name;
+        try {
+          name = await asset.titleAsync;
+        } catch (_) {
+          name = null;
         }
-      } catch (e) {
-        _uploadStatusNotifiers[asset.id]?.value = 'Failed: $e';
+        _initNotifiersForVideo(asset.id);
+        _uploadProgressNotifiers[asset.id]?.value = 0;
+        entries.add({
+          'assetId': asset.id,
+          // The asset's own timestamp — the same string a gallery scan
+          // derives for this file, so the UUID back-fill matches the upload
+          // it produced instead of having to guess.
+          'title': titleFmt.format(asset.createDateTime),
+          if (name != null && name.isNotEmpty) 'fileName': name,
+        });
       }
-    }
 
-    setState(() {
-      _loading = false;
-      _selectedVideos.clear();
-    });
+      if (entries.isEmpty) {
+        _showSnackBar('Everything selected is already on YouTube.');
+        return;
+      }
+
+      final added = await widget.scheduler.addJobs(
+        entries,
+        channelId,
+        widget.accountManager.currentAccount?.email ?? '',
+        destination: UploadDestination.youtube,
+      );
+
+      var queued = 0;
+      for (final asset in targets) {
+        if (added.contains(asset.id)) {
+          queued++;
+          _uploadStatusNotifiers[asset.id]?.value = 'Queued';
+        } else {
+          // The queue refused it: already queued, or already sent.
+          _uploadStatusNotifiers[asset.id]?.value = 'Already queued/uploaded';
+        }
+      }
+      if (queued > 0) await _recordUpload();
+
+      setState(() => _selectedVideos.clear());
+      if (queued == 0) {
+        _showSnackBar('Nothing was queued — those files are already up.');
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(
+              '$queued video${queued == 1 ? '' : 's'} queued — the UUID tag '
+              'is written to the title at upload time.'),
+          backgroundColor: Colors.green,
+        ));
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   Widget _buildDrawer() {

@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
 
+import '../services/media_cache.dart';
+
 /// Full-screen viewer for local gallery photos, the same experience the
 /// Telegram photos get: horizontal swipe between stills, a close button and
 /// an "n / total" pill. Opens regardless of the tile's queue/YT/TG state.
@@ -107,6 +109,20 @@ class _LocalPhotoTileState extends State<_LocalPhotoTile> {
   Future<File?>? _fileFuture;
   Future<Uint8List?>? _thumbFuture;
 
+  /// The exported copy this tile is showing, held while the tile is on
+  /// screen so the media cache's sweep never deletes it mid-display. The
+  /// tile would fall back to its thumbnail if the file went — holding it
+  /// means it does not have to.
+  String? _heldPath;
+
+  @override
+  void dispose() {
+    final path = _heldPath;
+    _heldPath = null;
+    if (path != null) MediaCache.instance.release(path);
+    super.dispose();
+  }
+
   /// The fast stand-in shown until the full-resolution image has a frame,
   /// so paging never lands on a black rectangle.
   Widget _thumbPlaceholder() {
@@ -137,7 +153,16 @@ class _LocalPhotoTileState extends State<_LocalPhotoTile> {
 
   @override
   Widget build(BuildContext context) {
-    _fileFuture ??= widget.asset.file;
+    _fileFuture ??= widget.asset.file.then((file) {
+      // Hold it for as long as this tile lives; a tile that is already gone
+      // by the time the export lands has nobody to show it to, so it is
+      // left for the sweep instead of being held forever.
+      if (file != null && mounted && file.existsSync()) {
+        _heldPath = file.path;
+        MediaCache.instance.retain(file.path);
+      }
+      return file;
+    });
     return FutureBuilder<File?>(
       future: _fileFuture,
       builder: (_, snap) {

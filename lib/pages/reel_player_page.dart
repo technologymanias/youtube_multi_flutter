@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
+
+import '../services/media_cache.dart';
 import 'package:video_player/video_player.dart';
 
 class ReelPlayerPage extends StatefulWidget {
@@ -96,6 +98,24 @@ class _ReelVideoTileState extends State<_ReelVideoTile> {
   /// away and back, or retried) can tell that it must not touch state anymore.
   int _initSeq = 0;
 
+  /// The exported copy this tile is playing from, held for as long as the
+  /// controller has it open so the media cache's sweep cannot delete the
+  /// file out from under a decoder that is mid-read.
+  String? _heldPath;
+
+  void _retainCopy(String path) {
+    if (_heldPath == path) return;
+    _releaseCopy();
+    _heldPath = path;
+    MediaCache.instance.retain(path);
+  }
+
+  void _releaseCopy() {
+    final path = _heldPath;
+    _heldPath = null;
+    if (path != null) MediaCache.instance.release(path);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -145,6 +165,7 @@ class _ReelVideoTileState extends State<_ReelVideoTile> {
 
       controller = VideoPlayerController.file(file);
       _controller = controller;
+      _retainCopy(file.path);
       await controller.initialize().timeout(const Duration(seconds: 30));
 
       // Everything that clears or replaces `_controller` goes through
@@ -179,6 +200,7 @@ class _ReelVideoTileState extends State<_ReelVideoTile> {
   }
 
   void _disposeVideo() {
+    _releaseCopy();
     final controller = _controller;
     _controller = null;
     _initialized = false;

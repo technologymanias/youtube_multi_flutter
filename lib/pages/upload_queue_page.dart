@@ -7,7 +7,9 @@ import 'package:intl/intl.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 
 import '../youtube_uploader.dart';
+import '../services/upload_cancel.dart';
 import '../services/upload_scheduler.dart';
+import '../services/media_cache.dart';
 import '../services/media_index.dart';
 import '../services/account_manager.dart';
 import '../services/telegram_service.dart';
@@ -30,6 +32,16 @@ class UploadQueuePage extends StatefulWidget {
   /// otherwise both copies run an upload at once over one Telegram socket.
   final bool isSentinel;
 
+  /// Whether this copy is the page actually on screen.
+  ///
+  /// The shell mounts every PageView neighbor within scroll-cache range, so
+  /// merely being built is not a signal to start loading: the first gallery
+  /// walk and the first badge/destination checks wait for this to flip true.
+  /// Uploads are deliberately *not* gated on it — the runner, the heartbeat
+  /// and the scheduler listener attach in [initState] regardless, so the
+  /// queue keeps pumping while this page sits behind Home.
+  final bool active;
+
   const UploadQueuePage({
     Key? key,
     required this.scheduler,
@@ -38,6 +50,7 @@ class UploadQueuePage extends StatefulWidget {
     this.telegramService,
     this.folderStore,
     this.isSentinel = false,
+    this.active = true,
   }) : super(key: key);
 
   @override
@@ -48,7 +61,10 @@ class _UploadQueuePageState extends State<UploadQueuePage>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
   @override
   bool get wantKeepAlive => true;
-  bool _isUploading = false;
+  /// Uploads in flight are counted by `UploadScheduler` (see its `pump`),
+  /// not here: this State can be rebuilt, kept alive or never opened, and
+  /// none of that may stall the queue or let two copies of the page claim
+  /// work at once. This page only supplies the runner.
   bool _isDisposed = false;
   List<AssetEntity> _galleryVideos = [];
   Set<AssetEntity> _selectedForQueue = {};
@@ -68,9 +84,11 @@ class _UploadQueuePageState extends State<UploadQueuePage>
   static int _savedTabIndex = 0;
   static bool _savedShowPicker = true;
 
-  /// Which slice of the queue is on screen. Static for the same reason as
-  /// the scroll offsets: the shell rebuilds this page from scratch whenever
-  /// it refreshes, and a fresh element must not dump the user back to page 1.
+  /// Which page of the **Waiting** backlog is on screen — the section that
+  /// grows into the thousands, so the one that needs paging at all. Static
+  /// for the same reason as the scroll offsets: the shell rebuilds this page
+  /// from scratch whenever it refreshes, and a fresh element must not dump
+  /// the user back to page 1 of a 150-page backlog.
   static int _savedQueuePage = 0;
 
   /// Jobs per queue page. One tile is a whole row with badges and progress,
@@ -78,10 +96,58 @@ class _UploadQueuePageState extends State<UploadQueuePage>
   /// bounded page keeps the eagerly-built `ListView` cheap.
   static const int _queuePageSize = 20;
 
+  /// The Waiting section's own page index.
   int _queuePage = 0;
+
+  /// Which day the "Scheduled · YouTube" card is showing. Static for the
+  /// same reason as [_savedQueuePage]: the shell rebuilds this page from
+  /// scratch whenever it refreshes, and a fresh element must not throw the
+  /// user back to the first day of a plan that runs for five.
+  static int _savedYtScheduleDay = 0;
+
+  int _ytScheduleDay = 0;
+
+  /// Which page of the completed history is on screen. Separate from
+  /// [_queuePage] because it is a separate list with its own length —
+  /// sharing one index would make one pager silently clamp the other.
+  static int _savedCompletedPage = 0;
+
+  int _completedPage = 0;
+
+  /// The other two sections page on their own index for the same reason:
+  /// one shared index meant one control moved four different lists, and
+  /// whichever section the index happened to belong to last was the only
+  /// one you could actually read.
+  static int _savedScheduledPage = 0;
+  static int _savedFailedPage = 0;
+
+  int _scheduledPage = 0;
+  int _failedPage = 0;
+
+  /// Anchors for scrolling a section into view when its pager is used, so
+  /// the rows the new page selected are the ones under the thumb rather
+  /// than a screenful of stats card above them.
+  final GlobalKey _waitingKey = GlobalKey();
+  final GlobalKey _scheduledKey = GlobalKey();
+  final GlobalKey _completedKey = GlobalKey();
+  final GlobalKey _failedKey = GlobalKey();
 
   bool _gridRestored = false;
   bool _queueRestored = false;
+
+  /// Whether the first expensive pass — gallery walk plus the post-frame
+  /// badge/destination checks — has run.
+  ///
+  /// It waits for [UploadQueuePage.active]: the shell builds every
+  /// PageView neighbor within scroll-cache range, so construction alone
+  /// used to be enough to start a full photo-library walk, and the
+  /// sentinel copy repeated that walk while the user sat on Home.
+  bool _activated = false;
+
+  /// Whether a gallery walk is already in flight. First activation and
+  /// both "open the library" buttons can ask for one; concurrent runs
+  /// used to stack full walks of the photo library on top of each other.
+  bool _loadingGallery = false;
 
   /// Heartbeat for rolling the upload schedule forward and refreshing the
   /// YT/TG badges while the page is alive.
@@ -97,17 +163,52 @@ class _UploadQueuePageState extends State<UploadQueuePage>
       _localTabIndex = _savedTabIndex;
       _showPicker = _savedShowPicker;
       _queuePage = _savedQueuePage;
+      _ytScheduleDay = _savedYtScheduleDay;
+      _completedPage = _savedCompletedPage;
+      _scheduledPage = _savedScheduledPage;
+      _failedPage = _savedFailedPage;
     }
     WidgetsBinding.instance.addObserver(this);
-    widget.scheduler.addListener(_onSchedulerChanged);
-    widget.telegramService?.addListener(_onTelegramChanged);
-    widget.folderStore?.addListener(_onFoldersChanged);
+    // The sentinel copy is a swipe placeholder: it shares the scheduler's
+    // state for the frame or two it may be on screen, but it must not add
+    // its own listeners — every notification would rebuild a page nobody
+    // is looking at, on top of the real copy doing the same.
+    if (!widget.isSentinel) {
+      widget.scheduler.addListener(_onSchedulerChanged);
+      widget.telegramService?.addListener(_onTelegramChanged);
+      widget.folderStore?.addListener(_onFoldersChanged);
+    }
     _scrollCtrl.addListener(_onGridScrolled);
     _queueScrollCtrl.addListener(_onQueueScrolled);
+    // Hand the scheduler its runner: from here on it decides how many jobs
+    // run and which one is next, and starts them the moment there is room.
+    if (!widget.isSentinel) widget.scheduler.attachRunner(_runUpload);
     if (!widget.isSentinel) {
       _tick = Timer.periodic(const Duration(seconds: 60), (_) => _onTick());
     }
+    _restoreScrollPosition();
+    if (widget.active) _activate();
+  }
+
+  @override
+  void didUpdateWidget(covariant UploadQueuePage old) {
+    super.didUpdateWidget(old);
+    // The shell rebuilds every page on each scheduler notification; only a
+    // real false→true transition may start the deferred first load.
+    if (widget.active && !old.active) _activate();
+  }
+
+  /// The one expensive first pass, run the first time this copy is really
+  /// on screen. Everything here used to run in [initState], which meant it
+  /// ran for every constructed copy — including the sentinel and the
+  /// neighbors the PageView keeps within scroll-cache range while the user
+  /// is resting on a completely different tab.
+  void _activate() {
+    if (_activated || widget.isSentinel) return;
+    _activated = true;
+    _loadGallery();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _updateCurrentMonth();
       // Deleting a copy in the official Telegram app is invisible to us
       // until something asks Telegram about it — do that once the page is
@@ -115,14 +216,38 @@ class _UploadQueuePageState extends State<UploadQueuePage>
       _requestBadgeCheck();
       _refreshDefaultDestination();
     });
-    _restoreScrollPosition();
-    _loadGallery();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) return;
     _requestBadgeCheck();
+    // Coming back from the background is exactly when the keychain was
+    // least able to answer (device locked, launch in the background), so it
+    // is the most likely moment for the read to have failed on first try.
+    _retryStorageIfNeeded();
+  }
+
+  /// Re-attempts the storage read while it is failing, from every place the
+  /// page wakes up. A blocked read means the queue is being shown empty and
+  /// every save is refused — waiting for the user to notice a banner and tap
+  /// it would leave the app one crash away from losing the queue for good.
+  Future<void> _retryStorageIfNeeded() async {
+    if (widget.isSentinel) return;
+    final blocked = widget.scheduler.writesBlocked ||
+        MediaIndex.instance.writesBlocked;
+    if (!blocked) return;
+    try {
+      await widget.scheduler.retryStorageRead();
+    } catch (_) {
+      // A failed retry just leaves the banner up; the next heartbeat tries.
+    }
+    try {
+      await MediaIndex.instance.retryStorageRead();
+    } catch (_) {
+      // Same: keep the banner rather than crash the page.
+    }
+    if (mounted) setState(() {});
   }
 
   /// One heartbeat while the page is alive. Scheduling only used to move
@@ -132,10 +257,23 @@ class _UploadQueuePageState extends State<UploadQueuePage>
   void _onTick() {
     if (!mounted || widget.isSentinel) return;
     widget.scheduler.promoteDueScheduled();
+    // Re-evaluate the funnel every minute, not just when the queue changes.
+    // claimNext() refuses YouTube once today's 15 are spent, and nothing else
+    // fires at midnight — so this tick is what lets a job that was blocked
+    // yesterday get claimed after the budget resets.
+    _processNextIfNeeded();
     _requestBadgeCheck();
     // The drawer can flip the default destination while this page is behind
     // it; the queue button's count is derived from it, so keep it current.
     _refreshDefaultDestination();
+    // Keep trying a failed storage read on the heartbeat too: a keychain
+    // that was locked at launch usually answers a minute later.
+    _retryStorageIfNeeded();
+    // And take back the copies photo_manager has exported into tmp since the
+    // last pass. An overnight run creates one per upload; leaving them all
+    // for iOS to reclaim is what filled the container to 2 GB and made the
+    // reclamation land in the middle of uploads.
+    unawaited(MediaCache.instance.sweep());
   }
 
   /// The long-press path for a multi-selection: one sheet files every picked
@@ -166,6 +304,9 @@ class _UploadQueuePageState extends State<UploadQueuePage>
     _isDisposed = true;
     _tick?.cancel();
     WidgetsBinding.instance.removeObserver(this);
+    // Only detach our own runner — the sentinel shares the scheduler and must
+    // never take the real page's funnel away from it.
+    if (!widget.isSentinel) widget.scheduler.detachRunner(_runUpload);
     widget.scheduler.removeListener(_onSchedulerChanged);
     widget.telegramService?.removeListener(_onTelegramChanged);
     widget.folderStore?.removeListener(_onFoldersChanged);
@@ -246,18 +387,58 @@ class _UploadQueuePageState extends State<UploadQueuePage>
     _restoreScrollPosition();
   }
 
-  /// Moves to another slice of the queue. The saved scroll offset belongs to
-  /// the page it was taken on, so it is dropped rather than replayed against
-  /// a completely different set of tiles.
+  /// Moves the Waiting backlog to another page.
   void _gotoQueuePage(int page) {
     if (page == _queuePage) return;
     _queuePage = page;
     if (!widget.isSentinel) _savedQueuePage = page;
-    _savedQueueOffset = 0;
-    _queueRestored = true;
     setState(() {});
+    _scrollToSection(_waitingKey);
+  }
+
+  /// Moves the Scheduled section to another page.
+  void _gotoScheduledPage(int page) {
+    if (page == _scheduledPage) return;
+    _scheduledPage = page;
+    if (!widget.isSentinel) _savedScheduledPage = page;
+    setState(() {});
+    _scrollToSection(_scheduledKey);
+  }
+
+  /// Moves the Failed section to another page.
+  void _gotoFailedPage(int page) {
+    if (page == _failedPage) return;
+    _failedPage = page;
+    if (!widget.isSentinel) _savedFailedPage = page;
+    setState(() {});
+    _scrollToSection(_failedKey);
+  }
+
+  /// Puts [anchor] just under the app bar once the new page is on screen.
+  ///
+  /// Every pager lives in its header now, so a tap has to leave *that*
+  /// section's rows in view: the old control jumped to the top of the list,
+  /// which meant paging the history landed you on the stats card with the
+  /// rows you asked for still a screen below.
+  void _scrollToSection(GlobalKey anchor) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_queueScrollCtrl.hasClients) _queueScrollCtrl.jumpTo(0);
+      if (!mounted || anchor.currentContext == null) return;
+      if (!_queueScrollCtrl.hasClients) return;
+      // The list is drawn behind a transparent app bar (extendBodyBehind-
+      // AppBar), so "top of the viewport" is underneath it — align to the
+      // fraction of the viewport that sits below the bar instead.
+      final position = _queueScrollCtrl.position;
+      final inset = MediaQuery.of(context).padding.top +
+          kToolbarHeight +
+          12;
+      final alignment =
+          (inset / position.viewportDimension).clamp(0.0, 1.0);
+      Scrollable.ensureVisible(
+        anchor.currentContext!,
+        alignment: alignment,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOut,
+      );
     });
   }
 
@@ -391,13 +572,28 @@ class _UploadQueuePageState extends State<UploadQueuePage>
     setState(() {});
     // Deferred: scheduler notifications fire synchronously from inside
     // claimNext()/markFailed(), which used to re-enter _processNextIfNeeded()
-    // before _isUploading was set and started every pending job at once.
+    // before the slot was counted and start every pending job at once.
     scheduleMicrotask(() {
       if (mounted) _processNextIfNeeded();
     });
   }
 
   Future<void> _loadGallery() async {
+    if (_loadingGallery) return;
+    _loadingGallery = true;
+    try {
+      await _walkGallery();
+    } finally {
+      _loadingGallery = false;
+    }
+  }
+
+  /// The actual photo-library walk behind [_loadGallery].
+  ///
+  /// Permission, then one paged pass per media type — the single most
+  /// expensive thing this page does, and the reason both copies of it
+  /// loading at once was worth a guard of its own.
+  Future<void> _walkGallery() async {
     final permission = await PhotoManager.requestPermissionExtend();
     if (!permission.isAuth) return;
     List<AssetEntity> all = [];
@@ -534,24 +730,79 @@ class _UploadQueuePageState extends State<UploadQueuePage>
       final entries = <Map<String, String>>[];
       for (int i = 0; i < targets.length; i++) {
         final v = targets[i];
-        final file = await v.file;
+        // The file's *name*, never the file itself: `await v.file` makes
+        // photo_manager write a full-size copy into the app's tmp for every
+        // queued item (222 of them took a device to 2.13 GB), and iOS
+        // reclaims tmp whenever it feels like it — which is how those same
+        // copies turned into `PathNotFoundException` failures hours later.
+        // The path is resolved when the upload actually runs.
+        String? name;
+        try {
+          name = await v.titleAsync;
+        } catch (_) {
+          name = null;
+        }
         final ts = now.add(Duration(minutes: i));
         entries.add({
           'assetId': v.id,
           'title': titleFmt.format(ts),
-          if (file != null) 'filePath': file.path,
+          if (name != null && name.isNotEmpty) 'fileName': name,
         });
       }
 
-      await widget.scheduler.addJobs(entries, channelId, email,
+      final added = await widget.scheduler.addJobs(entries, channelId, email,
           destination: destination, folder: folder);
-      queued.addAll(targets.map((v) => v.id));
+      // Only what the scheduler actually accepted: a file it refused as
+      // already queued or already uploaded must not count as "added", or
+      // the toast would claim work that never happened.
+      queued.addAll(added);
     }
 
     if (clearSelection && mounted) {
       setState(() => _selectedForQueue.clear());
     }
     return queued.length;
+  }
+
+  /// The "clear whole queue" button, behind its confirmation: nothing is
+  /// removed until the user says so, and the dialog spells out what is
+  /// about to go — how many jobs, and how many of them are mid-flight and
+  /// will be stopped. The upload history (media index) is kept, so cleared
+  /// files are not invited back by the next sync.
+  Future<void> _confirmClearQueue() async {
+    final scheduler = widget.scheduler;
+    final total = scheduler.jobs.length;
+    if (total == 0) return;
+    final running = scheduler.uploadingCount;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Clear the whole queue?'),
+        content: Text(
+          running > 0
+              ? '$total jobs will be removed — including $running upload(s) '
+                  'in flight, which stop at their next piece. Files already '
+                  'uploaded stay remembered and will not be queued again. '
+                  'This cannot be undone.'
+              : '$total jobs will be removed. Files already uploaded stay '
+                  'remembered and will not be queued again. This cannot be '
+                  'undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Clear'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await scheduler.clearAll();
   }
 
   Future<void> _deleteSelected() async {
@@ -733,54 +984,187 @@ class _UploadQueuePageState extends State<UploadQueuePage>
     );
   }
 
-  Future<void> _processNextIfNeeded() async {
+  /// Asks the scheduler to fill every free slot.
+  ///
+  /// Nothing about *how many* lives here any more: `UploadScheduler.pump`
+  /// owns the count, re-reads `concurrentUploads` on every pass and is
+  /// re-entrant-safe, so this is just "there may be room now, go look".
+  void _processNextIfNeeded() {
     if (widget.isSentinel) return;
-    if (_isUploading) return;
-    // Claim the flag before claimNext(): it notifies listeners synchronously,
-    // which re-enters this method and would claim every pending job at once.
-    _isUploading = true;
-    final job = widget.scheduler.claimNext();
-    if (job == null) {
-      _isUploading = false;
-      return;
+    widget.scheduler.pump();
+  }
+
+  /// One file the upload of [job] can read, plus the asset it came from
+  /// while that asset still exists.
+  ///
+  /// Returned only when the path exists *now*. `photo_manager` answers with
+  /// a path it checked a moment earlier, and iOS reclaims the app's `tmp`
+  /// whenever it is under pressure, so "the plugin said so" is not the same
+  /// as "the bytes are there" — which is precisely what the queue rows
+  /// reporting `PathNotFoundException` were showing.
+  Future<_ResolvedSource?> _resolveSource(UploadJob job,
+      {AssetEntity? known}) async {
+    var asset = known ?? _findAsset(job.assetId);
+    if (asset == null) {
+      // The grid only holds the first page of each album, and a sync queues
+      // the oldest videos first — exactly the ones that may not be loaded
+      // here. Resolve by id rather than failing the upload as inaccessible.
+      try {
+        asset = await AssetEntity.fromId(job.assetId);
+      } catch (_) {
+        asset = null;
+      }
     }
 
+    File? file;
+    if (asset != null) file = await _export(asset);
+
+    // Only jobs written by a build that resolved paths at queue time still
+    // carry one. It is a copy in tmp like any other, so it is checked and
+    // never trusted.
+    if (file == null && job.filePath != null) {
+      final stored = File(job.filePath!);
+      if (stored.existsSync()) file = stored;
+    }
+
+    if (file == null) return null;
+    return _ResolvedSource(asset, file);
+  }
+
+  /// photo_manager's file for [asset], but only when it is really on disk.
+  ///
+  /// A path that has already gone is asked for once more: the plugin
+  /// re-exports on a cache miss, so the second call writes the copy out
+  /// again instead of handing back the same dead path. Two attempts, then
+  /// null — the caller decides what a missing file means.
+  Future<File?> _export(AssetEntity asset) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      File? candidate;
+      try {
+        candidate = await asset.file;
+      } catch (e) {
+        debugPrint('[Queue] asset export failed: $e');
+        return null;
+      }
+      if (candidate != null && candidate.existsSync()) return candidate;
+      if (candidate != null) {
+        debugPrint('[Queue] exported copy is missing: ${candidate.path}');
+      }
+    }
+    return null;
+  }
+
+  /// Shown when a job's file is not on the device any more — deleted from
+  /// the gallery, or its exported copy reclaimed by iOS for want of storage.
+  /// One source of truth with the scheduler, so the automatic requeue on
+  /// load recognises exactly the message this page writes.
+  static const String _missingFileError = UploadScheduler.missingFileError;
+
+  /// Shown when the reason nothing resolves is that iOS no longer lets this
+  /// app near the photo library. The two are easy to confuse — both surface
+  /// as "the asset would not give me a file" — and only one of them is fixed
+  /// by freeing storage. This is the other: the permission iOS takes away
+  /// when the phone is under pressure, or that a Settings tap can restore.
+  static const String _noPhotosAccessError =
+      'Photos access is off for this app, so its files cannot be read — iOS '
+      'revokes it when the iPhone runs low on storage. Turn it back on in '
+      'Settings → Privacy → Photos, then tap Retry.';
+
+  /// The message for a job whose file could not be produced, decided by
+  /// asking *why*: no photo access says so, otherwise it really is a missing
+  /// file. Split out so every failure path in this page reports the same
+  /// honest reason instead of blaming storage for a revoked permission.
+  Future<String> _missingFileMessage() async {
     try {
-      File? file;
+      final state = await PhotoManager.requestPermissionExtend();
+      if (!state.hasAccess) return _noPhotosAccessError;
+    } catch (_) {
+      // Could not ask (plugin fault, unsupported platform): fall through to
+      // the storage message rather than failing the check itself.
+    }
+    return _missingFileError;
+  }
 
-      var asset = _findAsset(job.assetId);
-      if (asset == null) {
-        // The grid only holds the first page of each album, and a sync queues
-        // the oldest videos first — exactly the ones that may not be loaded
-        // here. Resolve by id rather than failing the upload as inaccessible.
-        try {
-          asset = await AssetEntity.fromId(job.assetId);
-        } catch (_) {
-          asset = null;
-        }
-      }
-      if (asset != null) {
-        file = await asset.file;
-      }
-
-      if (file == null && job.filePath != null) {
-        final f = File(job.filePath!);
-        if (f.existsSync()) file = f;
-      }
-
-      if (file == null) {
-        await widget.scheduler.markFailed(job.id, 'File not accessible');
-        _isUploading = false;
-        _processNextIfNeeded();
+  /// Runs one claimed job: resolve the file, send it, then hand the space
+  /// back.
+  ///
+  /// The queue is deliberately **live** in the Google-Backup sense: at most
+  /// `concurrentUploads` jobs are ever in flight, each one materialises its
+  /// own copy inside that slot, and the copy is deleted the moment the slot
+  /// finishes — before the engine releases the slot and claims the next job.
+  /// Nothing therefore accumulates across a night's backup, which is what
+  /// used to fill the container until iOS started reclaiming files
+  /// mid-upload (and, at that storage pressure, revoking camera/mic access
+  /// app-wide).
+  Future<void> _runUpload(UploadJob job) async {
+    final cache = MediaCache.instance;
+    String? held;
+    try {
+      final first = await _resolveSource(job);
+      if (first == null) {
+        await widget.scheduler.markFailed(
+            job.id, await _missingFileMessage());
         return;
+      }
+      // Held for as long as the send runs: the sweep only ever deletes
+      // copies with no holder, so a file being read cannot be reclaimed
+      // from under it.
+      held = first.file.path;
+      cache.retain(held);
+      try {
+        await _send(job, first.asset, first.file);
+      } on FileSystemException {
+        // The copy went away between resolving it and reading it. Fetch a
+        // fresh one and run the whole send again, rather than failing a job
+        // whose only problem was a file that no longer exists. Not eager:
+        // the same path may be handed straight back, and photo_manager only
+        // re-exports once it notices the file is really gone.
+        await cache.release(held);
+        held = null;
+        final again = await _resolveSource(job, known: first.asset);
+        if (again == null) {
+          await widget.scheduler.markFailed(
+              job.id, await _missingFileMessage());
+          return;
+        }
+        held = again.file.path;
+        cache.retain(held);
+        await _send(job, again.asset, again.file);
+      }
+    } on UploadCancelled {
+      // A pause asked this mid-file. Not a failure: the engine catches
+      // it too and puts the job back in `pending` for resume to restart.
+      rethrow;
+    } catch (e) {
+      await widget.scheduler.markFailed(job.id, await _friendlyError(e));
+    } finally {
+      // Eager, and awaited: the finished job's bytes go back to the device
+      // *here*, so `UploadScheduler._drive` only releases the slot (and
+      // claims the next job) once there is genuinely room for it. A paused
+      // job frees its copy too — resuming re-exports from the asset.
+      if (held != null) await cache.release(held, eager: true);
+    }
+    // Slot release and the "is there more work" kick belong to
+    // `UploadScheduler._drive`, which awaits this future and then does both.
+  }
+
+  /// Everything that happens once the file exists: which destination, which
+  /// credential, and how the verdict is recorded. Split out of [_runUpload]
+  /// so the "the copy vanished" retry can run the entire send again over a
+  /// freshly exported file.
+  Future<void> _send(UploadJob job, AssetEntity? asset, File file) async {
+    try {
+      // A pause that landed while this job was being set up: stop before
+      // reading a byte. The engine puts the job back in line; a pause is
+      // not a failure.
+      if (widget.scheduler.isCancelRequested(job.id)) {
+        throw const UploadCancelled();
       }
 
       if (job.destination == UploadDestination.telegram) {
         final tel = widget.telegramService;
         if (tel == null) {
           await widget.scheduler.markFailed(job.id, 'Telegram not configured');
-          _isUploading = false;
-          _processNextIfNeeded();
           return;
         }
         // The short UUID tag rides on the caption exactly as it does on the
@@ -797,6 +1181,7 @@ class _UploadQueuePageState extends State<UploadQueuePage>
           videoDuration: asset?.duration ?? 0,
           thumbBytes: asset != null ? await _telegramThumb(asset) : null,
           videoHint: asset?.type == AssetType.video ? true : null,
+          shouldAbort: () => widget.scheduler.isCancelRequested(job.id),
         );
         // Record the real message id so the TG badge can later be verified
         // against Telegram instead of being trusted forever. Only a numeric
@@ -820,23 +1205,49 @@ class _UploadQueuePageState extends State<UploadQueuePage>
         }
         widget.scheduler.clearDeletedOnTelegram(job.id);
       } else {
-        final token = widget.accessToken;
-        if (token == null) {
+        // Google access tokens live about an hour, and a long queue
+        // outlives one. Ask for a current token per job instead of trusting
+        // the value this page was built with — a stale token makes every
+        // later YouTube job fail while Telegram happily keeps uploading,
+        // which is exactly how a day's 15 never gets finished.
+        final initial =
+            await widget.accountManager.getAccessToken() ?? widget.accessToken;
+        if (initial == null) {
           await widget.scheduler.markFailed(job.id, 'Not signed in');
-          _isUploading = false;
-          _processNextIfNeeded();
           return;
         }
+        var token = initial;
+        // `file` is promoted by the null check above, but not inside a
+        // closure — take the definite non-null reference once, here.
+        final source = file;
 
-        final uploader = YouTubeUploader(token, selectedChannelId: job.channelId);
-        final bytes = await file.readAsBytes();
+        Future<String?> send() => YouTubeUploader(
+              token,
+              selectedChannelId: job.channelId,
+            ).uploadResumableFile(
+              file: source,
+              title: job.taggedTitle,
+              description: 'Uploaded via Flutter app',
+              onProgress: (p) => widget.scheduler.markProgress(job.id, p),
+              shouldAbort: () => widget.scheduler.isCancelRequested(job.id),
+            );
 
-        final videoId = await uploader.uploadResumable(
-          videoBytes: bytes,
-          title: job.taggedTitle,
-          description: 'Uploaded via Flutter app',
-          onProgress: (p) => widget.scheduler.markProgress(job.id, p),
-        );
+        String? videoId;
+        try {
+          videoId = await send();
+        } catch (e) {
+          if (!_looksLikeAuthFailure(e)) rethrow;
+          // The credential died mid-session: refresh once and run the upload
+          // again rather than failing a job that only ever needed a valid
+          // token.
+          final fresh =
+              await widget.accountManager.getAccessToken(forceRefresh: true);
+          if (fresh == null || fresh == token) rethrow;
+          token = fresh;
+          widget.scheduler
+              .setStatusMessage(job.id, 'Session refreshed — retrying…');
+          videoId = await send();
+        }
 
         if (videoId != null && videoId.isNotEmpty) {
           await MediaIndex.instance.link(
@@ -849,7 +1260,8 @@ class _UploadQueuePageState extends State<UploadQueuePage>
         if (videoId != null && job.folder != null && job.folder!.isNotEmpty) {
           try {
             widget.scheduler.setStatusMessage(job.id, 'Adding to folder "${job.folder}"…');
-            await uploader.addVideoToPlaylist(videoId, job.folder!);
+            await YouTubeUploader(token, selectedChannelId: job.channelId)
+                .addVideoToPlaylist(videoId, job.folder!);
           } catch (_) {
             // Folder creation is best-effort
           }
@@ -857,18 +1269,46 @@ class _UploadQueuePageState extends State<UploadQueuePage>
 
         await widget.scheduler.markCompleted(job.id, youtubeVideoId: videoId ?? '');
       }
+    } on FileSystemException {
+      // The file stopped existing mid-send (`PathNotFoundException` from a
+      // read, a length check, an open). Never recorded as a dead job here:
+      // `_runUpload` exports a fresh copy and runs the send again.
+      rethrow;
+    } on UploadCancelled {
+      // A pause asked for this mid-file. Not a failure: the engine catches
+      // it too and puts the job back to `pending` for resume to restart.
+      rethrow;
     } catch (e) {
-      await widget.scheduler.markFailed(job.id, _friendlyError(e));
+      await widget.scheduler.markFailed(job.id, await _friendlyError(e));
     }
-
-    _isUploading = false;
-    _processNextIfNeeded();
   }
 
-  String _friendlyError(Object e) {
+  /// The message a failed row shows. Raw exceptions are for the log; a
+  /// person reading the queue needs to know whether tapping Retry can help.
+  Future<String> _friendlyError(Object e) async {
+    if (e is FileSystemException) {
+      // Both attempts to fetch a fresh copy have already run by the time
+      // this is reached, so the file really is not on the device any more —
+      // or this app is no longer allowed to read it. Ask which.
+      return _missingFileMessage();
+    }
     const prefix = 'Bad state: ';
     final s = e.toString();
     return s.startsWith(prefix) ? s.substring(prefix.length) : s;
+  }
+
+  /// Whether [e] is the shape YouTube returns when the bearer token is no
+  /// longer usable — the one failure worth retrying with a fresh credential
+  /// instead of marking the job dead.
+  bool _looksLikeAuthFailure(Object e) {
+    final s = e.toString().toLowerCase();
+    return s.contains('401') ||
+        s.contains('403') ||
+        s.contains('unauthorized') ||
+        s.contains('invalid credential') ||
+        s.contains('invalid_credentials') ||
+        s.contains('authentication') ||
+        s.contains('auth error');
   }
 
   AssetEntity? _findAsset(String assetId) {
@@ -885,12 +1325,35 @@ class _UploadQueuePageState extends State<UploadQueuePage>
     return _buildQueueView();
   }
 
+  /// Memoized grid thumbnails, oldest first (a hit re-inserts to refresh
+  /// its place, so eviction is least-recently-used rather than plain age).
+  ///
+  /// Bounded because each entry holds a decoded ~300×420 frame for the life
+  /// of the page and the grid can scroll through the whole gallery: without
+  /// a cap the cache grew with everything the user had ever scrolled past —
+  /// and there used to be two copies of this page keeping one each.
   final Map<String, Future<Uint8List?>> _thumbnailCache = {};
+
+  /// Entries past this fall off the front of [_thumbnailCache]. Comfortably
+  /// more than a screenful of the 3-column grid, so scrolling never shows a
+  /// tile that was evicted while still on screen.
+  static const int _maxThumbnailCache = 200;
 
   /// Memoized: the grid passes this into a FutureBuilder, and rebuilding with
   /// a fresh future re-requested every thumbnail on each scheduler notification.
-  Future<Uint8List?> _safeThumbnail(AssetEntity video) =>
-      _thumbnailCache.putIfAbsent(video.id, () => _loadThumbnail(video));
+  Future<Uint8List?> _safeThumbnail(AssetEntity video) {
+    final cached = _thumbnailCache.remove(video.id);
+    if (cached != null) {
+      _thumbnailCache[video.id] = cached;
+      return cached;
+    }
+    final fresh = _loadThumbnail(video);
+    _thumbnailCache[video.id] = fresh;
+    if (_thumbnailCache.length > _maxThumbnailCache) {
+      _thumbnailCache.remove(_thumbnailCache.keys.first);
+    }
+    return fresh;
+  }
 
   Future<Uint8List?> _loadThumbnail(AssetEntity video) async {
     if (_isDisposed) return null;
@@ -1332,46 +1795,119 @@ class _UploadQueuePageState extends State<UploadQueuePage>
     }
   }
 
+  /// Shown while storage cannot be read: the queue below may be showing
+  /// nothing while the real one is still on disk, and no save is allowed
+  /// until a read succeeds. Tapping Retry re-attempts it at once instead of
+  /// waiting for the next heartbeat.
+  Widget _storageBanner() {
+    if (!widget.scheduler.writesBlocked &&
+        !MediaIndex.instance.writesBlocked) {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.amber.shade900,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.amber),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.sd_storage, color: Colors.amber, size: 20),
+          const SizedBox(width: 10),
+          const Expanded(
+            child: Text(
+              'Storage could not be read — the queue may be incomplete and '
+              'changes are not being saved. Usually fixed by unlocking the '
+              'device and retrying.',
+              style: TextStyle(color: Colors.white, fontSize: 13),
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            onPressed: _retryStorageIfNeeded,
+            child: const Text('Retry',
+                style: TextStyle(color: Colors.amber, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildQueueView() {
     // Both counters answer for the account in view: YouTube's 15-a-day is
     // per channel, Telegram's uploads belong to the signed-in phone number.
     final channel = widget.accountManager.selectedChannel;
     final ytToday =
         widget.scheduler.todayYoutubeCountForChannel(channel?.id);
-    final tgToday = widget.scheduler
-        .todayTelegramCountForAccount(widget.telegramService?.accountKey);
+    // Telegram is a backlog ratio, not a calendar one: done out of everything
+    // still owed, so `222/2937` moves the moment an upload finishes.
+    final (tgDone, tgTotal) = widget.scheduler
+        .telegramSyncProgressForAccount(widget.telegramService?.accountKey);
     final tgPhone = widget.telegramService?.accountPhone;
     final paused = widget.scheduler.paused;
     final all = widget.scheduler.jobs;
-    final active = all.where((j) => j.status == JobStatus.pending || j.status == JobStatus.uploading).toList();
-    final scheduled = widget.scheduler.scheduledJobs.toList();
+    // YouTube's schedule has its own day-by-day card (built below), so those
+    // rows are taken out of the flat list here — otherwise every planned
+    // YouTube upload would be rendered twice, once in the card and once in
+    // this list, and the page counts would add up to more work than exists.
+    final scheduled = widget.scheduler.scheduledJobs
+        .where((j) => !j.uploadedToYoutube)
+        .toList();
     final completed = widget.scheduler.completedJobs.toList();
     final failed = widget.scheduler.failedJobs.toList();
 
-    // One flat list in display order, then a slice of it per page. Sections
-    // are rebuilt from the slice, so a header only appears when its kind has
-    // rows on this page — and Active always sorts first, which keeps the
-    // upload in flight on page 1 no matter how much history piled up behind.
-    final ordered = <UploadJob>[
-      ...active, ...scheduled, ...failed, ...completed,
-    ];
-    var totalPages = (ordered.length + _queuePageSize - 1) ~/ _queuePageSize;
-    if (totalPages < 1) totalPages = 1;
-    var page = _queuePage;
-    if (page > totalPages - 1) page = totalPages - 1;
-    if (page < 0) page = 0;
-    final slice = ordered
-        .skip(page * _queuePageSize)
-        .take(_queuePageSize)
-        .toList();
-    final pageActive =
-        slice.where((j) => j.status == JobStatus.pending || j.status == JobStatus.uploading).toList();
-    final pageScheduled =
-        slice.where((j) => j.status == JobStatus.scheduled).toList();
-    final pageFailed =
-        slice.where((j) => j.status == JobStatus.failed).toList();
-    final pageCompleted =
-        slice.where((j) => j.status == JobStatus.completed).toList();
+    // The live window: only `concurrentUploads` jobs are ever "Active" —
+    // the ones the engine is running, topped up with the next pending rows
+    // it is about to claim. Everything else is backlog and waits in
+    // "Waiting" until a slot frees, at which point the finished job's copy
+    // is already off the disk (released eagerly by `_runUpload`) and the
+    // next rows slide up into the window. Nothing is dropped; the list just
+    // no longer opens at 3000.
+    final active = widget.scheduler.activeWindow;
+    final waiting = widget.scheduler.waitingJobs;
+    final slots = widget.scheduler.concurrentUploads;
+
+    // Every section pages over **its own** list with **its own** index, and
+    // carries its pager on its own header. One shared pager could only ever
+    // sit somewhere on the page, and it ended up below Completed's pager —
+    // so the control for the backlog read as though it moved the history.
+    //
+    // Completed history is paginated like everything else, but never mixed
+    // into the live list: it used to be, and that is why the pager read 150
+    // pages and never moved — an upload finishing simply traded its place
+    // in Active for a place in Completed, so the total stayed the same from
+    // the first minute to the last even as the backlog drained.
+    final waitingAt = _clampPage(_queuePage, waiting.length);
+    if (waitingAt.page != _queuePage) {
+      _queuePage = waitingAt.page;
+      if (!widget.isSentinel) _savedQueuePage = waitingAt.page;
+    }
+    final scheduledAt = _clampPage(_scheduledPage, scheduled.length);
+    if (scheduledAt.page != _scheduledPage) {
+      _scheduledPage = scheduledAt.page;
+      if (!widget.isSentinel) _savedScheduledPage = scheduledAt.page;
+    }
+    final failedAt = _clampPage(_failedPage, failed.length);
+    if (failedAt.page != _failedPage) {
+      _failedPage = failedAt.page;
+      if (!widget.isSentinel) _savedFailedPage = failedAt.page;
+    }
+    final completedAt = _clampPage(_completedPage, completed.length);
+    if (completedAt.page != _completedPage) {
+      _completedPage = completedAt.page;
+      if (!widget.isSentinel) _savedCompletedPage = completedAt.page;
+    }
+
+    // One page of each section. Active is the whole window — it is at most
+    // `concurrentUploads` rows, so paging it would only ever hide the upload
+    // that is in flight.
+    final pageActive = active;
+    final pageWaiting = _pageOf(waiting, _queuePage);
+    final pageScheduled = _pageOf(scheduled, _scheduledPage);
+    final pageFailed = _pageOf(failed, _failedPage);
+    final pageCompleted = _pageOf(completed, _completedPage);
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -1388,27 +1924,11 @@ class _UploadQueuePageState extends State<UploadQueuePage>
             tooltip: paused ? 'Resume whole queue' : 'Pause whole queue',
             onPressed: () => widget.scheduler.setPaused(!paused),
           ),
-          if (all.where((j) => j.status == JobStatus.pending || j.status == JobStatus.scheduled).isNotEmpty)
-            PopupMenuButton<String>(
-              icon: const Icon(Icons.play_arrow, color: Colors.green),
-              tooltip: 'Resume/Schedule uploads',
-              onSelected: (action) {
-                if (action == 'resume_all') {
-                  for (final j in all.where((j) => j.status == JobStatus.pending)) {
-                    widget.scheduler.resumePending(j.id);
-                  }
-                  _processNextIfNeeded();
-                } else if (action == 'resume_scheduled') {
-                  for (final j in all.where((j) => j.status == JobStatus.scheduled)) {
-                    widget.scheduler.resumePending(j.id);
-                  }
-                  _processNextIfNeeded();
-                }
-              },
-              itemBuilder: (_) => [
-                const PopupMenuItem(value: 'resume_all', child: Text('Resume pending')),
-                const PopupMenuItem(value: 'resume_scheduled', child: Text('Resume scheduled')),
-              ],
+          if (all.isNotEmpty)
+            IconButton(
+              icon: const Icon(Icons.delete_sweep, color: Colors.redAccent),
+              tooltip: 'Clear whole queue',
+              onPressed: _confirmClearQueue,
             ),
           if (failed.isNotEmpty)
             IconButton(icon: const Icon(Icons.refresh), onPressed: () => widget.scheduler.retryAllFailed()),
@@ -1426,6 +1946,7 @@ class _UploadQueuePageState extends State<UploadQueuePage>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  _storageBanner(),
                   Icon(Icons.cloud_upload_outlined, size: 64, color: Colors.grey[600]),
                   const SizedBox(height: 16),
                   Text('Queue is empty', style: TextStyle(color: Colors.grey[400], fontSize: 18)),
@@ -1449,6 +1970,7 @@ class _UploadQueuePageState extends State<UploadQueuePage>
                 top: MediaQuery.of(context).padding.top + kToolbarHeight + 12,
                 left: 12, right: 12, bottom: 12),
               children: [
+                _storageBanner(),
                 Container(
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
@@ -1462,7 +1984,10 @@ class _UploadQueuePageState extends State<UploadQueuePage>
                         children: [
                           const Icon(Icons.videocam, color: Colors.red, size: 18),
                           const SizedBox(width: 8),
-                          Flexible(
+                          // Expanded, not Flexible + Spacer: the label takes
+                          // whatever is left, so the count is pinned to the
+                          // right edge no matter how long the channel name is.
+                          Expanded(
                             child: Text(
                                 channel != null &&
                                         widget.accountManager.channels.length > 1
@@ -1471,8 +1996,9 @@ class _UploadQueuePageState extends State<UploadQueuePage>
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(color: Colors.grey[300], fontSize: 13)),
                           ),
-                          const Spacer(),
+                          const SizedBox(width: 8),
                           Text('$ytToday/${UploadScheduler.youtubeDailyLimit}',
+                              textAlign: TextAlign.right,
                               style: TextStyle(color: Colors.grey[300], fontWeight: FontWeight.bold)),
                         ],
                       ),
@@ -1495,22 +2021,25 @@ class _UploadQueuePageState extends State<UploadQueuePage>
                         children: [
                           const Icon(Icons.telegram, color: Colors.blue, size: 18),
                           const SizedBox(width: 8),
-                          Flexible(
+                          Expanded(
                             child: Text(
                                 tgPhone != null
-                                    ? 'Telegram Today · $tgPhone'
-                                    : 'Telegram Today',
+                                    ? 'Telegram Sync · $tgPhone'
+                                    : 'Telegram Sync',
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(color: Colors.grey[300], fontSize: 13)),
                           ),
-                          const Spacer(),
-                          Text('$tgToday',
+                          const SizedBox(width: 8),
+                          Text('$tgDone/$tgTotal',
+                              textAlign: TextAlign.right,
                               style: TextStyle(color: Colors.grey[300], fontWeight: FontWeight.bold)),
                         ],
                       ),
                       const SizedBox(height: 6),
                       TweenAnimationBuilder<double>(
-                        tween: Tween(begin: 0, end: tgToday > 0 ? 1.0 : 0.0),
+                        tween: Tween(
+                            begin: 0,
+                            end: tgTotal > 0 ? tgDone / tgTotal : 0.0),
                         duration: const Duration(milliseconds: 500),
                         builder: (_, v, __) => ClipRRect(
                           borderRadius: BorderRadius.circular(4),
@@ -1540,7 +2069,7 @@ class _UploadQueuePageState extends State<UploadQueuePage>
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            'Queue paused — nothing new will start until you resume',
+                            'Queue paused — running uploads are stopping, nothing new starts until you resume',
                             style: TextStyle(color: Colors.amber[200], fontSize: 12),
                           ),
                         ),
@@ -1555,56 +2084,440 @@ class _UploadQueuePageState extends State<UploadQueuePage>
                 ],
                 const SizedBox(height: 16),
 
+                // Section order is deliberate: what is running, then what is
+                // waiting its turn, then what is planned for a later day,
+                // then what has already gone up, and failures last. The eye
+                // follows a file's life downwards, and the only thing worth
+                // stopping for is work that has not finished yet.
                 if (pageActive.isNotEmpty) ...[
-                  Text('Active (${pageActive.length})', style: TextStyle(color: Colors.grey[400], fontSize: 13, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
+                  // At most `concurrentUploads` rows, so it is shown whole
+                  // and carries no pager — there is never a second page of
+                  // "what is running right now".
+                  _sectionHeader(
+                    title: 'Active (${pageActive.length}/$slots)',
+                    page: 0,
+                    totalPages: 1,
+                    onSelect: _noopPage,
+                  ),
                   ...pageActive.map((job) => _buildJobTile(job)),
                   const SizedBox(height: 16),
                 ],
 
+                if (pageWaiting.isNotEmpty) ...[
+                  _sectionHeader(
+                    key: _waitingKey,
+                    title: 'Waiting (${waiting.length})',
+                    page: _queuePage,
+                    totalPages: waitingAt.pages,
+                    onSelect: _gotoQueuePage,
+                  ),
+                  ...pageWaiting.map((job) => _buildJobTile(job)),
+                  const SizedBox(height: 16),
+                ],
+
                 if (pageScheduled.isNotEmpty) ...[
-                  Text('Scheduled (${pageScheduled.length})', style: TextStyle(color: Colors.grey[400], fontSize: 13, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
+                  _sectionHeader(
+                    key: _scheduledKey,
+                    title: 'Scheduled (${scheduled.length})',
+                    page: _scheduledPage,
+                    totalPages: scheduledAt.pages,
+                    onSelect: _gotoScheduledPage,
+                  ),
                   ...pageScheduled.map((job) => _buildJobTile(job)),
                   const SizedBox(height: 16),
                 ],
 
+                // YouTube's plan belongs with the scheduled work rather than
+                // at the top of the page: it is the same thing — files
+                // waiting for their day — just the half that only fits on
+                // screen one day at a time.
+                _buildYoutubeScheduleCard(),
+
+                // History sits above failures on purpose: "did it go up?"
+                // is asked far more often than "what broke?", and a retry
+                // button buried under a thousand finished uploads is a
+                // retry button nobody presses.
+                if (pageCompleted.isNotEmpty) ...[
+                  _sectionHeader(
+                    key: _completedKey,
+                    title: 'Completed (${completed.length})',
+                    page: _completedPage,
+                    totalPages: completedAt.pages,
+                    onSelect: _gotoCompletedPage,
+                  ),
+                  ...pageCompleted.map((job) => _buildJobTile(job)),
+                  const SizedBox(height: 16),
+                ],
+
                 if (pageFailed.isNotEmpty) ...[
-                  Text('Failed (${pageFailed.length})', style: TextStyle(color: Colors.red[400], fontSize: 13, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
+                  _sectionHeader(
+                    key: _failedKey,
+                    title: 'Failed (${failed.length})',
+                    page: _failedPage,
+                    totalPages: failedAt.pages,
+                    onSelect: _gotoFailedPage,
+                    color: Colors.red[400],
+                  ),
                   ...pageFailed.map((job) => _buildJobTile(job)),
                   const SizedBox(height: 16),
                 ],
-
-                if (pageCompleted.isNotEmpty) ...[
-                  Text('Completed (${completed.length})', style: TextStyle(color: Colors.grey[400], fontSize: 13, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  ...pageCompleted.map((job) => _buildJobTile(job)),
-                ],
-
-                if (totalPages > 1) ...[
-                  const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      IconButton(
-                        icon: const Icon(Icons.chevron_left, color: Colors.white70),
-                        onPressed:
-                            page > 0 ? () => _gotoQueuePage(page - 1) : null,
-                      ),
-                      Text('Page ${page + 1} of $totalPages',
-                          style: TextStyle(color: Colors.grey[400], fontSize: 13)),
-                      IconButton(
-                        icon: const Icon(Icons.chevron_right, color: Colors.white70),
-                        onPressed: page < totalPages - 1
-                            ? () => _gotoQueuePage(page + 1)
-                            : null,
-                      ),
-                    ],
-                  ),
-                ],
               ],
             ),
+    );
+  }
+
+  /// Placeholder for a section that has no pager at all (Active): keeps the
+  /// header's call sites uniform without a control that would do nothing.
+  void _noopPage(int page) {}
+
+  /// One section's header: its name and total on the left, **its own** pager
+  /// on the right.
+  ///
+  /// The pager lives on the header of the list it moves, for every section.
+  /// That is the point of the layout: the queue used to carry one pager at
+  /// the very bottom of the page — underneath Completed's own pager — so
+  /// paging Waiting looked like it was moving the history, and the control
+  /// for the section you were reading was nowhere near it.
+  Widget _sectionHeader({
+    Key? key,
+    required String title,
+    required int page,
+    required int totalPages,
+    required void Function(int) onSelect,
+    Color? color,
+  }) {
+    return Padding(
+      key: key,
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              title,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                  color: color ?? Colors.grey[400],
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600),
+            ),
+          ),
+          const SizedBox(width: 8),
+          _sectionPager(page: page, totalPages: totalPages, onSelect: onSelect),
+        ],
+      ),
+    );
+  }
+
+  /// `|‹‹ ‹ 12/150 › ››|` — the compact control a section header carries.
+  ///
+  /// First and last are kept even at this size: the full pager's page-number
+  /// chips exist so the end of a 150-page backlog is one tap away rather
+  /// than 149, and that reason does not get smaller with the control.
+  Widget _sectionPager({
+    required int page,
+    required int totalPages,
+    required void Function(int) onSelect,
+  }) {
+    if (totalPages <= 1) return const SizedBox.shrink();
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _pagerButton(
+          icon: Icons.first_page,
+          enabled: page > 0,
+          tooltip: 'First page',
+          onTap: () => onSelect(0),
+        ),
+        _pagerButton(
+          icon: Icons.chevron_left,
+          enabled: page > 0,
+          tooltip: 'Previous page',
+          onTap: () => onSelect(page - 1),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Text(
+            '${page + 1}/$totalPages',
+            style: TextStyle(
+                color: Colors.grey[400],
+                fontSize: 11,
+                fontWeight: FontWeight.w600),
+          ),
+        ),
+        _pagerButton(
+          icon: Icons.chevron_right,
+          enabled: page < totalPages - 1,
+          tooltip: 'Next page',
+          onTap: () => onSelect(page + 1),
+        ),
+        _pagerButton(
+          icon: Icons.last_page,
+          enabled: page < totalPages - 1,
+          tooltip: 'Last page ($totalPages)',
+          onTap: () => onSelect(totalPages - 1),
+        ),
+      ],
+    );
+  }
+
+  /// One page of [list], cut without touching the list itself.
+  static List<UploadJob> _pageOf(List<UploadJob> list, int page) => list
+      .skip(page * _queuePageSize)
+      .take(_queuePageSize)
+      .toList();
+
+  /// [page] clamped to the pages [count] really has, plus that page count.
+  ///
+  /// Every list here shrinks as work drains (and again whenever a row is
+  /// swiped away), so an index left behind at 149 would point past the end
+  /// on the very next build.
+  static ({int page, int pages}) _clampPage(int page, int count) {
+    var pages = (count + _queuePageSize - 1) ~/ _queuePageSize;
+    if (pages < 1) pages = 1;
+    if (page > pages - 1) page = pages - 1;
+    if (page < 0) page = 0;
+    return (page: page, pages: pages);
+  }
+
+  /// Moves the "Scheduled · YouTube" card to another day. Same contract as
+  /// [_gotoQueuePage]: the index is written back to its static so a shell
+  /// rebuild does not drop the user to day one of a five-day plan.
+  void _gotoYtScheduleDay(int day) {
+    if (day == _ytScheduleDay) return;
+    _ytScheduleDay = day;
+    if (!widget.isSentinel) _savedYtScheduleDay = day;
+    setState(() {});
+  }
+
+  void _gotoCompletedPage(int page) {
+    if (page == _completedPage) return;
+    _completedPage = page;
+    if (!widget.isSentinel) _savedCompletedPage = page;
+    setState(() {});
+    _scrollToSection(_completedKey);
+  }
+
+  /// Scheduled YouTube jobs grouped by the day they are waiting for,
+  /// soonest first. One group is one page of the schedule card.
+  ///
+  /// Jobs with no date at all fall into an "unknown" group rather than being
+  /// dropped — a scheduled job without a date is still work the user has not
+  /// been shown, and hiding it would be the same mistake as the old card's
+  /// `take(5)`.
+  List<MapEntry<String, List<UploadJob>>> _youtubeScheduleDays() {
+    final byDay = <String, List<UploadJob>>{};
+    for (final job in widget.scheduler.scheduledJobs) {
+      if (!job.uploadedToYoutube) continue;
+      final key = job.scheduledDate?.toIso8601String().substring(0, 10) ??
+          'unscheduled';
+      byDay.putIfAbsent(key, () => []).add(job);
+    }
+    final keys = byDay.keys.toList()..sort();
+    return [for (final key in keys) MapEntry(key, byDay[key]!)];
+  }
+
+  /// The "Scheduled · YouTube" card: one calendar day on screen at a time,
+  /// with that day's jobs and a day pager underneath. Renders nothing when
+  /// nothing is planned, so a fully-sent queue does not carry an empty box.
+  Widget _buildYoutubeScheduleCard() {
+    final days = _youtubeScheduleDays();
+    if (days.isEmpty) return const SizedBox.shrink();
+
+    var day = _ytScheduleDay;
+    if (day > days.length - 1) day = days.length - 1;
+    if (day < 0) day = 0;
+    // Written back: jobs get promoted to `pending` at midnight and rows get
+    // swiped away, both of which shorten this list — a stale index would
+    // then point at a day that no longer exists.
+    if (day != _ytScheduleDay) {
+      _ytScheduleDay = day;
+      if (!widget.isSentinel) _savedYtScheduleDay = day;
+    }
+
+    final entry = days[day];
+    final jobs = entry.value;
+    final parsed = DateTime.tryParse(entry.key);
+    final label = parsed != null
+        ? DateFormat('EEE d MMM yyyy').format(parsed)
+        : entry.key;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.grey[900],
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.red.withValues(alpha: 0.3)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.schedule, color: Colors.red, size: 18),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text('Scheduled · YouTube',
+                    style: TextStyle(color: Colors.grey, fontSize: 13)),
+              ),
+              Text('${jobs.length} on this day',
+                  style: TextStyle(color: Colors.grey[500], fontSize: 11)),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(label,
+              style: TextStyle(
+                  color: Colors.blueGrey[200],
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          ...jobs.map((job) => _buildJobTile(job)),
+          const SizedBox(height: 4),
+          Center(
+            child: _pager(
+              page: day,
+              totalPages: days.length,
+              onSelect: _gotoYtScheduleDay,
+              label: 'Day ${day + 1} of ${days.length}',
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// `« ‹ 1 2 … 149 150 › »` with the current page highlighted.
+  ///
+  /// The old control was a pair of chevrons and a label, which meant the
+  /// last page of a 150-page queue could only be reached 149 times. First
+  /// and last are always one tap away, and the numbers are a window around
+  /// the current page with `…` for whatever falls outside it, so the row
+  /// stays the same width whether the queue is 3 pages or 300.
+  ///
+  /// Wrapped in a horizontal scroller: at the extremes the row is six chips
+  /// plus four buttons, which is wider than a phone once the ListView's
+  /// padding is taken off, and an overflow here would be a red stripe
+  /// across the queue rather than a nudge.
+  Widget _pager({
+    required int page,
+    required int totalPages,
+    required void Function(int) onSelect,
+    required String label,
+  }) {
+    if (totalPages <= 1) return const SizedBox.shrink();
+    final numbers = _pageNumbers(page, totalPages);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Center(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _pagerButton(
+                  icon: Icons.first_page,
+                  enabled: page > 0,
+                  tooltip: 'First page',
+                  onTap: () => onSelect(0),
+                ),
+                _pagerButton(
+                  icon: Icons.chevron_left,
+                  enabled: page > 0,
+                  tooltip: 'Previous page',
+                  onTap: () => onSelect(page - 1),
+                ),
+                for (final n in numbers)
+                  n == null
+                      ? Padding(
+                          padding:
+                              const EdgeInsets.symmetric(horizontal: 2),
+                          child: Text('…',
+                              style: TextStyle(
+                                  color: Colors.grey[600], fontSize: 12)),
+                        )
+                      : _pageChip(n, page, onSelect),
+                _pagerButton(
+                  icon: Icons.chevron_right,
+                  enabled: page < totalPages - 1,
+                  tooltip: 'Next page',
+                  onTap: () => onSelect(page + 1),
+                ),
+                _pagerButton(
+                  icon: Icons.last_page,
+                  enabled: page < totalPages - 1,
+                  tooltip: 'Last page ($totalPages)',
+                  onTap: () => onSelect(totalPages - 1),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(label,
+            style: TextStyle(color: Colors.grey[500], fontSize: 11)),
+      ],
+    );
+  }
+
+  /// The visible page numbers: the current page ±2, always including 1 and
+  /// the last, with a null standing for each `…` gap wider than one.
+  List<int?> _pageNumbers(int page, int totalPages) {
+    final wanted = <int>{1, totalPages, page + 1};
+    for (var d = -2; d <= 2; d++) {
+      final n = page + 1 + d;
+      if (n >= 1 && n <= totalPages) wanted.add(n);
+    }
+    final sorted = wanted.toList()..sort();
+    final out = <int?>[];
+    for (var i = 0; i < sorted.length; i++) {
+      if (i > 0 && sorted[i] - sorted[i - 1] > 1) out.add(null);
+      out.add(sorted[i]);
+    }
+    return out;
+  }
+
+  Widget _pageChip(int number, int page, void Function(int) onSelect) {
+    final current = number == page + 1;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 1),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(4),
+        onTap: current ? null : () => onSelect(number - 1),
+        child: Container(
+          padding:
+              const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+          decoration: BoxDecoration(
+            color: current ? Colors.green : Colors.grey[850],
+            borderRadius: BorderRadius.circular(4),
+            border:
+                Border.all(color: current ? Colors.green : Colors.grey[800]!),
+          ),
+          child: Text('$number',
+              style: TextStyle(
+                  color: current ? Colors.white : Colors.grey[400],
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold)),
+        ),
+      ),
+    );
+  }
+
+  Widget _pagerButton({
+    required IconData icon,
+    required bool enabled,
+    required String tooltip,
+    required VoidCallback onTap,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: IconButton(
+        icon: Icon(icon, size: 18),
+        color: enabled ? Colors.white70 : Colors.grey[800],
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+        onPressed: enabled ? onTap : null,
+      ),
     );
   }
 
@@ -1746,4 +2659,17 @@ class _UploadQueuePageState extends State<UploadQueuePage>
       ),
     );
   }
+}
+
+/// What [_resolveSource] hands back: a file that exists right now, and the
+/// gallery asset it came from while that asset is still there.
+///
+/// The asset travels along because a retry after the copy vanished has to
+/// re-export *the same* asset instead of looking it up again — and because
+/// the Telegram path needs its dimensions, duration and thumbnail.
+class _ResolvedSource {
+  final AssetEntity? asset;
+  final File file;
+
+  const _ResolvedSource(this.asset, this.file);
 }

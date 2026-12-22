@@ -66,6 +66,27 @@ class AccountManager extends ChangeNotifier {
     _accessToken = auth.accessToken;
   }
 
+  /// The bearer token to send YouTube requests with.
+  ///
+  /// Google access tokens expire roughly an hour after they are issued, and
+  /// the queue comfortably runs longer than that — so anything that matters
+  /// (an upload, above all) must ask here rather than reuse the value the
+  /// screen happened to be built with.
+  ///
+  /// [forceRefresh] goes back to Google for a new one; the previous token is
+  /// kept when that fails, so a flaky network degrades to "the token we
+  /// already had" instead of to nothing at all.
+  Future<String?> getAccessToken({bool forceRefresh = false}) async {
+    if (_currentAccount == null) return _accessToken;
+    if (!forceRefresh && _accessToken != null) return _accessToken;
+    try {
+      await _refreshAccessToken();
+    } catch (e) {
+      debugPrint('Access token refresh failed: $e');
+    }
+    return _accessToken;
+  }
+
   Future<void> signIn() async {
     _loading = true;
     notifyListeners();

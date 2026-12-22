@@ -6,6 +6,7 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'account_manager.dart';
+import 'media_index.dart';
 import 'upload_scheduler.dart';
 
 /// One category the profile page can sync on its own.
@@ -34,6 +35,30 @@ class MasterSyncPlan {
   bool get isEmpty => !youtube && !telegram;
 }
 
+/// One category's local gallery measured against its destination: how many
+/// local items already have a copy up there, and how many still do not.
+///
+/// Produced by [MasterSync.refreshCounts] purely from a local gallery scan
+/// plus the queue/media index — no network — so it is cheap enough to refresh
+/// on a timer. Both numbers are deliberately nullable *at the map level*
+/// rather than here: a category whose counts have never been computed is
+/// absent from the map (rendered as "—"), because a permission denial must
+/// never be displayed as "0 pending, 0 uploaded".
+class SyncCategoryCounts {
+  const SyncCategoryCounts({required this.uploaded, required this.pending});
+
+  /// Local items of this category that already have a job on — or an index
+  /// record for — the destination, i.e. the "already uploaded" side.
+  final int uploaded;
+
+  /// Local items of this category with nothing on the destination: exactly
+  /// what the next sync would queue for it.
+  final int pending;
+
+  @override
+  String toString() => 'uploaded: $uploaded, pending: $pending';
+}
+
 /// What one pass of [MasterSync.syncNow] or [MasterSync.syncTarget] did, so
 /// the profile page can show something more useful than "it ran".
 class MasterSyncResult {
@@ -41,6 +66,7 @@ class MasterSyncResult {
     required this.youtubeAdded,
     required this.telegramAdded,
     this.skipped = 0,
+    this.heldBack = 0,
     this.error,
   });
 
@@ -49,8 +75,20 @@ class MasterSyncResult {
 
   /// Assets that belonged to this sync's category but already had a job on
   /// its destination — the "already uploaded" half of what someone is asking
-  /// about when they press a sync button.
+  /// about when they press a sync button. Assets held back by the YouTube
+  /// queue cap are counted in here too (nothing was added for them either),
+  /// which is why the status line subtracts [heldBack] before calling the
+  /// rest "already uploaded".
   final int skipped;
+
+  /// Assets the scan found but the pass deliberately did not queue, because
+  /// the YouTube queue was already at its 5-day cap — see
+  /// [UploadScheduler.youtubeSyncQueueCap].
+  ///
+  /// Zero on every Telegram path and whenever the cap had room. Distinguished
+  /// from [skipped] so the profile page can say "queue full, waiting" rather
+  /// than the lie "already uploaded" for work that has not gone up yet.
+  final int heldBack;
 
   final String? error;
 
@@ -92,12 +130,6 @@ class MasterSync extends ChangeNotifier {
   /// anything.
   static const Duration _interval = Duration(minutes: 15);
 
-  /// Ceiling on one pass. A phone with a decade of photos would otherwise
-  /// block the UI behind thousands of platform-channel lookups before a
-  /// single job exists. The cap counts assets that still need work — see
-  /// [_collect].
-  static const int _maxAssetsPerPass = 3000;
-
   final UploadScheduler scheduler;
   final AccountManager accounts;
 
@@ -109,6 +141,25 @@ class MasterSync extends ChangeNotifier {
   int _lastTelegram = 0;
   String? _lastError;
   Timer? _timer;
+
+  /// Last computed [SyncCategoryCounts] per category. A category that is
+  /// absent has never produced numbers (permission denied, or the first
+  /// scan has not finished) and must be shown as unknown, not as zeros.
+  final Map<SyncTarget, SyncCategoryCounts> _counts = {};
+
+  /// When [_counts] was last written, so the page can say how fresh the
+  /// numbers are. Stays null while the counts are still unknown.
+  DateTime? _countsAt;
+
+  /// Set while [refreshCounts] is walking the gallery, so the startup pass
+  /// and a post-sync refresh (or a manual one) cannot interleave over one
+  /// map and publish a half-written answer.
+  bool _counting = false;
+
+  /// The counts' own timer. [_timer] above only exists while the master
+  /// switch is on, but the statistics have to keep up even when sync is
+  /// off — otherwise the numbers counted at startup quietly rot.
+  Timer? _countsTimer;
 
   /// Per-target outcomes, so each toggle can report its own last run instead
   /// of one line that only describes whichever category ran last.
@@ -139,6 +190,19 @@ class MasterSync extends ChangeNotifier {
       _lastTargetResults[target];
 
   DateTime? lastRunFor(SyncTarget target) => _lastTargetRuns[target];
+
+  /// The counted state of one category, or null when it is still unknown —
+  /// permission was refused, or no pass has finished yet. The page renders
+  /// null as "—": reporting 0/0 instead would read as "everything uploaded",
+  /// the exact opposite of "we could not look".
+  SyncCategoryCounts? countsFor(SyncTarget target) => _counts[target];
+
+  /// When [countsFor] last changed, or null while nothing has been counted.
+  DateTime? get countsAt => _countsAt;
+
+  /// Whether a counting pass is in flight right now — lets the page show a
+  /// tiny spinner instead of a frozen number while the first scan runs.
+  bool get counting => _counting;
 
   /// The category with the most recent run, for the single status line under
   /// the buttons.
@@ -174,6 +238,18 @@ class MasterSync extends ChangeNotifier {
         ..addAll(SyncTarget.values);
     }
     _restartTimer();
+    // Counting is unconditional: the Home page's pending/uploaded figures
+    // are asked about the phone, not about a switch, so they have to exist
+    // even when master sync and every category are off. Counting only reads
+    // — it queues nothing — and a denied permission leaves the numbers
+    // unknown rather than zero.
+    unawaited(refreshCounts());
+    // The master timer is created only while the switch is on; counts get
+    // their own timer so they keep time in both states. Runs every [_interval]
+    // regardless of [_enabled], which is what stops the startup numbers from
+    // going stale after a few hours of shooting new clips.
+    _countsTimer?.cancel();
+    _countsTimer = Timer.periodic(_interval, (_) => unawaited(refreshCounts()));
     _notify();
     // The switch is a promise that everything missing gets queued, and a
     // restart is exactly when things went missing.
@@ -229,7 +305,105 @@ class MasterSync extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
+    // The counts timer outlives no one: an in-flight pass checks
+    // [_disposed] between scans, but the timer itself must stop with the
+    // shell so it cannot wake a dead notifier.
+    _countsTimer?.cancel();
     super.dispose();
+  }
+
+  // ------------------------------------------------------------ counting
+
+  /// Recomputes [countsFor] for **all four** categories by scanning the local
+  /// gallery and checking each asset against the app's record of the remote
+  /// side — the queue plus the [MediaIndex] — exactly like a sync does, but
+  /// with no network and nothing queued.
+  ///
+  /// Two deliberate limits on the answer:
+  ///
+  ///  * **No permission means no numbers.** A refused permission leaves the
+  ///    counts unknown (absent → rendered "—") instead of writing zeros:
+  ///    "0 pending, 0 uploaded" would read as "everything is already up",
+  ///    which is the opposite of "we were not allowed to look".
+  ///  * **It is a full walk, not a slice.** [_collect] covers every asset of
+  ///    the category, so `pending` is the exact number of files the next
+  ///    sync would queue and `uploaded` the exact number already up — not a
+  ///    floor cut off at some arbitrary batch size. The numbers describe
+  ///    what the next sync would actually do.
+  ///
+  /// Safe to fire from anywhere (startup, the periodic timer, straight after
+  /// a sync): overlapping runs are refused by [_counting], and a pass that
+  /// finds nothing new notifies no one, so the 15-minute tick costs nothing
+  /// when nothing has moved.
+  Future<void> refreshCounts() async {
+    if (_disposed || _counting) return;
+    _counting = true;
+    var changed = false;
+    // Whether this pass got as far as walking the library. A pass that never
+    // got permission produced no numbers *and* nothing for the page to react
+    // to, so it stays silent — see the notify at the end.
+    var walked = false;
+    try {
+      final permission = await PhotoManager.requestPermissionExtend();
+      // Leave whatever is known (probably nothing) untouched — see above.
+      if (!permission.isAuth) return;
+      walked = true;
+
+      // Coverage reads the media index; a fresh launch would otherwise
+      // count every uploaded file as pending until it finished loading.
+      await MediaIndex.instance.ensureLoaded();
+      // The three Telegram targets share one destination, so both covered
+      // sets are built once here rather than once per category.
+      final ytCovered = _coveredIds(UploadDestination.youtube);
+      final tgCovered = _coveredIds(UploadDestination.telegram);
+
+      for (final target in SyncTarget.values) {
+        final scan = await _collect(
+          type: requestTypeFor(target),
+          matches: (asset) => assetMatches(target, asset.type),
+          covered: destinationFor(target) == UploadDestination.youtube
+              ? ytCovered
+              : tgCovered,
+        );
+        // The shell may have gone while the gallery was being paged.
+        if (_disposed) return;
+        final next = SyncCategoryCounts(
+          uploaded: scan.covered,
+          pending: scan.assets.length,
+        );
+        final prev = _counts[target];
+        if (prev == null ||
+            prev.uploaded != next.uploaded ||
+            prev.pending != next.pending) {
+          _counts[target] = next;
+          changed = true;
+        }
+      }
+      if (changed) _countsAt = DateTime.now();
+    } catch (e) {
+      // Counting is a convenience; a platform failure must not surface as
+      // an unhandled future error, it just leaves the numbers as they were.
+      debugPrint('[MasterSync] count pass failed: $e');
+    } finally {
+      _counting = false;
+    }
+    // After _counting is cleared, so a listener that reacts by asking for
+    // another pass does not find itself refused.
+    //
+    // Two reasons to notify, and no more:
+    //
+    //  * something moved — a pass that found nothing new stays silent, so
+    //    the 15-minute tick costs no rebuild at all when no file has
+    //    changed hands;
+    //  * a walk was attempted and produced no numbers at all — that is the
+    //    only state where the page draws a spinner driven by [counting],
+    //    and without this the spinner would wait for some unrelated
+    //    notification to turn off.
+    //
+    // A pass that never got permission falls into neither: it produced
+    // nothing the page is waiting for, and notifying it here would leak a
+    // background scan's event into callers counting their own notifications.
+    if (changed || (walked && _counts.isEmpty)) _notify();
   }
 
   // ------------------------------------------------------------ one target
@@ -276,18 +450,51 @@ class MasterSync extends ChangeNotifier {
         telegram: !hasTelegramJob,
       );
 
-  /// Asset ids that already have a job on [destination], in flight or
-  /// finished. Anything in here is skipped by every sync path: "not uploaded
-  /// yet" means *no job at all*, because a failed job is already sitting in
-  /// the queue where it can be retried — queueing it again would only put a
-  /// duplicate next to it.
+  /// Asset ids that are already spoken for on [destination]: they have a
+  /// job in the queue — in flight, scheduled, failed waiting for its retry,
+  /// or finished with its copy still there — **or** the durable media index
+  /// says the file was uploaded and the queue has since forgotten it (a
+  /// cleared queue must not turn every sync into a re-upload).
+  ///
+  /// Anything in here is skipped by every sync path: "not uploaded yet"
+  /// means *no job at all*, because a failed job is already sitting in the
+  /// queue where it can be retried — queueing it again would only put a
+  /// duplicate next to it. [UploadScheduler.addJobs] re-checks the same
+  /// rule at insert time, so a scan whose answer went stale mid-walk still
+  /// cannot produce a duplicate.
   Set<String> _coveredIds(UploadDestination destination) => {
         for (final j in scheduler.jobs)
           if (destination == UploadDestination.telegram
               ? j.uploadedToTelegram
               : j.uploadedToYoutube)
             j.assetId,
+        for (final i in MediaIndex.instance.entries)
+          if (i.assetId != null &&
+              (destination == UploadDestination.telegram
+                  ? i.telegramMessageIds.isNotEmpty
+                  : (i.youtubeVideoId?.isNotEmpty ?? false)))
+            i.assetId!,
       };
+
+  /// How many *more* YouTube jobs a sync may put in the queue right now:
+  /// the 5-day cap ([UploadScheduler.youtubeSyncQueueCap]) minus the YouTube
+  /// jobs still waiting (pending, uploading, scheduled or failed).
+  ///
+  /// Why the cap exists: a phone with ten years of clips must not land 10000
+  /// scheduled rows the moment the toggle goes on — with 15 a day that is
+  /// years of dates nobody asked for and a queue nobody can read. Five days
+  /// is roughly what a person can see coming, and the room refills by itself:
+  /// as each day is spent, its completed jobs stop counting, so the next pass
+  /// tops the queue back up to 75. Nothing is ever un-queued — a result of 0
+  /// (or less) simply means "queue nothing this time".
+  ///
+  /// Both paths that queue YouTube from a sync — the per-category
+  /// [_runTarget] and the YouTube half of [syncNow] — read *this* method, at
+  /// the moment they are about to write, so they cannot disagree about how
+  /// much room is left, and toggling a category off and on tops the queue up
+  /// rather than adding another 75.
+  int _youtubeRoom() =>
+      UploadScheduler.youtubeSyncQueueCap - scheduler.queuedYoutubeCount();
 
   /// Queues one category, oldest first.
   ///
@@ -322,6 +529,10 @@ class MasterSync extends ChangeNotifier {
     _running = false;
     _runningTarget = null;
     _notify();
+    // The queue just grew (or did not), so the pending/uploaded figures on
+    // the Home page are already stale — recount now rather than waiting for
+    // the 15-minute tick. Fire-and-forget: counting has its own guard.
+    unawaited(refreshCounts());
     return result;
   }
 
@@ -336,6 +547,10 @@ class MasterSync extends ChangeNotifier {
     }
 
     final destination = destinationFor(target);
+    // Coverage reads the media index below; make sure it is on disk-loaded
+    // before the first answer, or a fresh launch would scan as if nothing
+    // had ever been uploaded.
+    await MediaIndex.instance.ensureLoaded();
     final scan = await _collect(
       type: requestTypeFor(target),
       matches: (asset) => assetMatches(target, asset.type),
@@ -350,8 +565,34 @@ class MasterSync extends ChangeNotifier {
       );
     }
 
-    final rows = _rows(scan.assets, _titlesFor(scan.assets));
-    await scheduler.addJobs(
+    // The YouTube queue only ever holds [UploadScheduler.youtubeSyncQueueCap]
+    // not-yet-uploaded jobs (see [_youtubeRoom]). The scan is oldest-first,
+    // so slicing to the room left hands the oldest clips to the queue and
+    // reports the rest as held back — never dropped, and never un-queued:
+    // the next pass tops back up to the cap as days are spent.
+    var toQueue = scan.assets;
+    var heldBack = 0;
+    if (destination == UploadDestination.youtube) {
+      final room = _youtubeRoom();
+      if (room <= 0) {
+        return MasterSyncResult(
+          youtubeAdded: 0,
+          telegramAdded: 0,
+          // Everything the scan found counted as skipped: the covered ones
+          // because they are already up, the rest because the cap refused
+          // them for now.
+          skipped: scan.covered + scan.assets.length,
+          heldBack: scan.assets.length,
+        );
+      }
+      if (toQueue.length > room) {
+        heldBack = toQueue.length - room;
+        toQueue = toQueue.sublist(0, room);
+      }
+    }
+
+    final rows = _rows(toQueue, _titlesFor(toQueue));
+    final added = await scheduler.addJobs(
       rows,
       accounts.selectedChannelId,
       accounts.currentAccount?.email ?? '',
@@ -360,10 +601,15 @@ class MasterSync extends ChangeNotifier {
 
     return MasterSyncResult(
       youtubeAdded:
-          destination == UploadDestination.youtube ? rows.length : 0,
+          destination == UploadDestination.youtube ? added.length : 0,
       telegramAdded:
-          destination == UploadDestination.telegram ? rows.length : 0,
-      skipped: scan.covered,
+          destination == UploadDestination.telegram ? added.length : 0,
+      // Anything the scan passed but the queue refused had gone stale
+      // mid-walk — queued by a tap, or uploaded while we were scanning.
+      // Held-back assets belong in there too: they were found and not
+      // added, for a different reason the row explains separately.
+      skipped: scan.covered + (rows.length - added.length) + heldBack,
+      heldBack: heldBack,
     );
   }
 
@@ -412,6 +658,10 @@ class MasterSync extends ChangeNotifier {
         ));
       }
 
+      // Both coverage sets read the media index (already-uploaded files
+      // stay covered even when the queue has been cleared), so load it
+      // before the first scan.
+      await MediaIndex.instance.ensureLoaded();
       final ytCovered = _coveredIds(UploadDestination.youtube);
       final tgCovered = _coveredIds(UploadDestination.telegram);
 
@@ -486,11 +736,30 @@ class MasterSync extends ChangeNotifier {
       // were scanned separately from the videos they are mixed in with.
       tgAssets.sort((a, b) => a.createDateTime.compareTo(b.createDateTime));
 
+      // Same 5-day ceiling as the per-category path — see [_youtubeRoom].
+      // Without this the master switch would be the one hole in the cap: it
+      // scans the whole library and would happily schedule a decade of clips
+      // onto YouTube's next days. The scan is already oldest-first, so
+      // trimming keeps the oldest clips for the queue and holds the rest
+      // back for the next pass (they are never dropped, and never un-queued).
+      var heldBack = 0;
+      if (ytAssets.isNotEmpty) {
+        final room = _youtubeRoom();
+        if (room <= 0) {
+          heldBack = ytAssets.length;
+          ytAssets.clear();
+        } else if (ytAssets.length > room) {
+          heldBack = ytAssets.length - room;
+          ytAssets.removeRange(room, ytAssets.length);
+        }
+      }
+
       if (ytAssets.isEmpty && tgAssets.isEmpty) {
         return _finish(MasterSyncResult(
           youtubeAdded: 0,
           telegramAdded: 0,
-          skipped: skipped,
+          skipped: skipped + heldBack,
+          heldBack: heldBack,
         ));
       }
 
@@ -506,20 +775,32 @@ class MasterSync extends ChangeNotifier {
 
       // Telegram first: those jobs go straight to pending, while the
       // YouTube call reads today's occupancy to decide what still fits and
-      // what rolls onto the next days.
+      // what rolls onto the next days. The counts come back from addJobs
+      // itself — anything it refused as already queued or already uploaded
+      // was never added, however many rows the scan handed over.
+      var ytAdded = 0;
+      var tgAdded = 0;
       if (tgAssets.isNotEmpty) {
-        await scheduler.addJobs(_rows(tgAssets, titles), channelId, email,
-            destination: UploadDestination.telegram);
+        tgAdded = (await scheduler.addJobs(_rows(tgAssets, titles), channelId,
+                email,
+                destination: UploadDestination.telegram))
+            .length;
       }
       if (ytAssets.isNotEmpty) {
-        await scheduler.addJobs(_rows(ytAssets, titles), channelId, email,
-            destination: UploadDestination.youtube);
+        ytAdded = (await scheduler.addJobs(_rows(ytAssets, titles), channelId,
+                email,
+                destination: UploadDestination.youtube))
+            .length;
       }
 
       return _finish(MasterSyncResult(
-        youtubeAdded: ytAssets.length,
-        telegramAdded: tgAssets.length,
-        skipped: skipped,
+        youtubeAdded: ytAdded,
+        telegramAdded: tgAdded,
+        skipped: skipped +
+            (ytAssets.length - ytAdded) +
+            (tgAssets.length - tgAdded) +
+            heldBack,
+        heldBack: heldBack,
       ));
     } catch (e) {
       debugPrint('[MasterSync] sync failed: $e');
@@ -546,34 +827,46 @@ class MasterSync extends ChangeNotifier {
   // ------------------------------------------------------------- scanning
 
   /// Every asset of [type] that [matches] and is not in [covered], oldest
-  /// first, capped at [_maxAssetsPerPass].
+  /// first — the whole remainder, not a slice of it.
   ///
   /// Oldest first is the point of a sync: the queue hands its work to the
   /// uploader in list order, so the oldest waiting clip goes up first.
   ///
-  /// Coverage is checked **while paging**, not afterwards — otherwise the cap
-  /// would be spent on assets that need no work, and a phone with ten years
-  /// of already uploaded videos would never reach the handful still waiting.
+  /// Coverage is checked **while paging**, not afterwards — otherwise the
+  /// walk would be spent on assets that need no work, and a phone with ten
+  /// years of already uploaded videos would never reach the handful still
+  /// waiting. Because it is checked per asset, pressing a category's toggle
+  /// off and on again queues exactly what is left over: the files already
+  /// sitting in the queue are covered, so they are counted as "already
+  /// uploaded" here and never handed to the scheduler a second time.
+  ///
+  /// The walk prefers the library's *everything* album when there is one —
+  /// every other album is a subset of it, so walking them all would look at
+  /// the same photo once per album it appears in and only ever add work.
   Future<ScanResult> _collect({
     required RequestType type,
     required bool Function(AssetEntity asset) matches,
     required Set<String> covered,
   }) async {
     final albums = await PhotoManager.getAssetPathList(type: type);
-    final picked = <String, AssetEntity>{};
-    var alreadyCovered = 0;
+    final everything = [for (final a in albums) if (a.isAll) a];
+    final walk = everything.isNotEmpty ? everything : albums;
 
-    for (final album in albums) {
-      if (picked.length >= _maxAssetsPerPass) break;
+    final picked = <String, AssetEntity>{};
+    // A set rather than a counter: the same asset can be reached twice on a
+    // library with no "everything" album, and counting it twice would make
+    // the status line claim more was already up than really is.
+    final seenCovered = <String>{};
+
+    for (final album in walk) {
       var page = 0;
-      while (picked.length < _maxAssetsPerPass) {
+      while (true) {
         final batch = await album.getAssetListPaged(page: page, size: 500);
         if (batch.isEmpty) break;
         for (final asset in batch) {
-          if (picked.length >= _maxAssetsPerPass) break;
           if (!matches(asset)) continue;
           if (covered.contains(asset.id)) {
-            alreadyCovered++;
+            seenCovered.add(asset.id);
             continue;
           }
           picked[asset.id] = asset;
@@ -585,7 +878,7 @@ class MasterSync extends ChangeNotifier {
 
     final assets = picked.values.toList()
       ..sort((a, b) => a.createDateTime.compareTo(b.createDateTime));
-    return (assets: assets, covered: alreadyCovered);
+    return (assets: assets, covered: seenCovered.length);
   }
 
   /// One title per asset, keyed by id, seeded with every title already in
