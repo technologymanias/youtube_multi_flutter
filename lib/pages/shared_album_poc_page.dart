@@ -16,7 +16,13 @@ import '../services/shared_album_uploader.dart';
 ///  3. Will `PHAssetCollectionChangeRequest` actually **post** a real photo,
 ///     and can we **confirm** it by re-fetching the album?
 ///
-/// Nothing here is a simulation: step 3 posts one genuine asset and then
+/// Two extra steps sit between the capability *hint* and that real attempt:
+/// **Diagnose** prints `canAdd/canRemove/canDelete/canRename` for every
+/// album, and **Dry run** creates the change request for the selected album
+/// while committing nothing. Together they tell a false-negative `canAdd`
+/// from a genuine refusal before anything is written.
+///
+/// Nothing here is a simulation: step 5 posts one genuine asset and then
 /// looks for it in the album. The verdict it prints is the same
 /// `SharedAlbumPostResult` the production runner consumes, so what you read
 /// here is exactly what a real batch would get.
@@ -98,7 +104,52 @@ class _SharedAlbumPocPageState extends State<SharedAlbumPocPage> {
         '${info.assetCount} items.');
   });
 
-  // ------------------------------------------------------------- step 3
+  // ------------------------------------------------------- steps 3 + 4
+
+  /// The capability table for every shared album — no side effects. Run
+  /// before any attempt so a blanket `canAdd=false` can be told apart from
+  /// "only this one album is refused".
+  Future<void> _diagnose() => _run(() async {
+    _say('Diagnosing every shared album (no changes are made)…');
+    final rows = await _poster.diagnose();
+    if (rows.isEmpty) {
+      _say('No rows returned — native diagnose unavailable in this build?');
+      return;
+    }
+    for (final r in rows) {
+      _say(
+        '“${r['title']}”  items=${r['assetCount']}  '
+        'canAdd=${r['canAdd']}  canRemove=${r['canRemove']}  '
+        'canDelete=${r['canDelete']}  canRename=${r['canRename']}  '
+        'subtype=${r['subtype']}',
+      );
+    }
+    _say('Rows with canAdd=false are a HINT only — dry run answers for real.');
+  });
+
+  /// Creates the change request for the selected album and commits nothing.
+  /// If this says `editable` while `canAdd=false`, the hint is a false
+  /// negative and the feature is not blocked.
+  Future<void> _dryRun() => _run(() async {
+    final album = _selected;
+    if (album == null) {
+      _say('Pick an album first.');
+      return;
+    }
+    _say('Dry run on “${album.title}” (change request created, nothing '
+        'committed)…');
+    final result = await _poster.dryRun(album.id);
+    if (result.ok) {
+      _say('DRY RUN OK — code=${result.code}. PhotoKit accepted building a '
+          'change request for this album; posting is likely to work.');
+    } else {
+      _say('DRY RUN FAILED — code=${result.code}'
+          '${result.error.isEmpty ? '' : ' error=${result.error}'}');
+      _say(_explain(result.code));
+    }
+  });
+
+  // ------------------------------------------------------------- step 5
 
   Future<void> _pickTestAsset() => _run(() async {
     final paths = await PhotoManager.getAssetPathList(onlyAll: true);
@@ -169,14 +220,25 @@ class _SharedAlbumPocPageState extends State<SharedAlbumPocPage> {
     'album_not_found' => 'The stored album id no longer resolves.',
     'not_a_shared_album' => 'That collection is not a shared album.',
     'add_not_allowed' =>
-      'Apple reports this album as not editable by this app. This is the '
-          'hard limit: a third-party app cannot post into it. If you see '
-          'this, the sync cannot be fully automatic and the adapter must '
-          'fall back to a user-confirmed workflow.',
+      'Apple reports this album as not editable by this app. This is now '
+          'only a pre-check hint — the dry run and the real post decide. If '
+          'the dry run also fails, a third-party app cannot post into it and '
+          'the adapter must fall back to a user-confirmed workflow.',
     'change_request_unavailable' =>
       'PhotoKit returned no change request for a shared album — the same '
           'hard limit, expressed one layer deeper.',
     'change_failed' => 'performChanges reported an error (see above).',
+    'change_exception' =>
+      'PhotoKit raised an NSException while building or applying the '
+          'change. Caught in the native bridge (never a crash). If this '
+          'repeats for every album, iOS is refusing third-party writes to '
+          'shared albums on this device/account.',
+    'editable' =>
+      'Dry run: PhotoKit created the change request successfully. The '
+          'capability hint was a false negative — posting can proceed.',
+    'accepted' =>
+      'PhotoKit accepted the change request (verification follows).',
+    'unsupported' => 'This build has no diagnose/dry-run support.',
     'change_rejected' => 'performChanges returned success=false.',
     'not_verified' =>
       'The change was accepted but the album does not show the asset yet. '
@@ -258,6 +320,24 @@ class _SharedAlbumPocPageState extends State<SharedAlbumPocPage> {
           const SizedBox(height: 10),
           _stepCard(
             step: '3',
+            title: 'Diagnose every album (read-only)',
+            subtitle: 'Capability table: canAdd / canRemove / canDelete / '
+                'canRename — no changes made',
+            button: 'Run diagnosis',
+            onPressed: _diagnose,
+          ),
+          const SizedBox(height: 10),
+          _stepCard(
+            step: '4',
+            title: 'Dry run on the selected album',
+            subtitle: 'Creates the change request, commits nothing. Answers '
+                '“would this accept a post?” for real.',
+            button: 'Dry run selected album',
+            onPressed: _dryRun,
+          ),
+          const SizedBox(height: 10),
+          _stepCard(
+            step: '5',
             title: 'Camera metadata reader',
             subtitle: 'Classify by EXIF / QuickTime make+model',
             button: 'Read test asset metadata',
@@ -265,7 +345,7 @@ class _SharedAlbumPocPageState extends State<SharedAlbumPocPage> {
           ),
           const SizedBox(height: 10),
           _stepCard(
-            step: '4',
+            step: '6',
             title: 'Post one real photo and confirm it',
             subtitle: _testAsset == null
                 ? 'No test asset chosen'
@@ -326,7 +406,7 @@ class _SharedAlbumPocPageState extends State<SharedAlbumPocPage> {
                 const SizedBox(height: 8),
                 if (_log.isEmpty)
                   Text(
-                    'Nothing run yet. Go 1 → 4 in order.',
+                    'Nothing run yet. Go 1 → 6 in order.',
                     style: TextStyle(color: Colors.grey[600], fontSize: 11),
                   )
                 else
@@ -336,12 +416,13 @@ class _SharedAlbumPocPageState extends State<SharedAlbumPocPage> {
                       child: Text(
                         line,
                         style: TextStyle(
-                          color: line.contains('SUCCESS')
+                          color: line.contains('SUCCESS') ||
+                                  line.contains('DRY RUN OK')
                               ? Colors.green[300]
                               : line.contains('FAILED') ||
-                                  line.contains('EXCEPTION')
-                              ? Colors.red[300]
-                              : Colors.grey[400],
+                                      line.contains('EXCEPTION')
+                                  ? Colors.red[300]
+                                  : Colors.grey[400],
                           fontSize: 11,
                           height: 1.35,
                           fontFamily: 'monospace',

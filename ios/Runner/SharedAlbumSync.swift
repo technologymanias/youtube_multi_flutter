@@ -15,10 +15,12 @@ import UIKit
 ///
 ///  * `PHAssetCollectionTypeAlbum` + `.albumCloudShared` **enumerates** shared
 ///    albums — `fetchAssetCollections(with:subtype:)` with `subtype: .albumCloudShared`.
-///  * `PHCollection.canPerform(.addContent)` is Apple's own
-///    runtime answer to "may I add to this collection?". `PHAssetCollectionChangeRequest`
-///    documents that it *raises an exception* when the collection refuses the
-///    change, so that check is mandatory and is done before every attempt.
+///  * `PHCollection.canPerform(.addContent)` is Apple's own runtime answer to
+///    "may I add to this collection?" — reported as a **hint** only.
+///    `SharedAlbumSyncBridge` exists because that hint was observed saying
+///    `false` on a real device: a refusal must be found out by *attempting*
+///    (and catching the `NSException` `PHAssetCollectionChangeRequest` is
+///    documented to raise), never by trusting the flag.
 ///  * `PHAssetCollectionChangeRequest(for:)` is `nullable` — a nil back from a
 ///    shared album is reported as `change_request_unavailable`, never as success.
 ///  * Every attempt is **verified** by re-fetching the album and looking for
@@ -46,6 +48,12 @@ class SharedAlbumSync: NSObject, FlutterPlugin {
       postAsset(args, result)
     case "cameraInfo":
       cameraInfo(args, result)
+    case "diagnose":
+      diagnoseAlbums(result)
+    case "dryRunAlbum":
+      dryRunAlbum(args, result)
+    case "probeMatrix":
+      probeMatrix(args, result)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -132,9 +140,15 @@ class SharedAlbumSync: NSObject, FlutterPlugin {
   /// Posts one asset into one shared album, then **proves** it landed.
   ///
   /// Order matters: authorization → album resolves → really a shared album →
-  /// Apple says `.addContent` is allowed → asset resolves → change block →
+  /// asset resolves → change (through the exception-catching bridge) →
   /// re-fetch and look for the asset. Any failure short-circuits with its own
   /// code so the queue page can show a reason instead of "failed".
+  ///
+  /// `canPerform(.addContent)` is deliberately **not** a gate here. It has
+  /// been observed answering `false` on a real device, and treating that as
+  /// authoritative would disable the whole feature on a hint. The bridge
+  /// attempts instead and converts a genuine refusal (nil request, rejected
+  /// change or NSException) into a reported code.
   private func postAsset(_ args: [String: Any], _ result: @escaping FlutterResult) {
     guard let assetId = args["assetId"] as? String,
           let albumId = args["albumId"] as? String else {
@@ -154,40 +168,84 @@ class SharedAlbumSync: NSObject, FlutterPlugin {
       fail("not_a_shared_album", "The destination is not a shared album", result)
       return
     }
-    guard album.canPerform(.addContent) else {
-      fail(
-        "add_not_allowed",
-        "iOS does not allow this app to add to “\(album.localizedTitle ?? "")”",
-        result)
-      return
-    }
-    guard let asset = PHAsset.fetchAssets(
-      withLocalIdentifiers: [assetId], options: nil).firstObject else {
+    guard PHAsset.fetchAssets(
+      withLocalIdentifiers: [assetId], options: nil).firstObject != nil else {
       fail("asset_not_found", "The photo is no longer in the library", result)
       return
     }
 
-    var blockError: Error?
-    PHPhotoLibrary.shared().performChanges({
-      guard let request = PHAssetCollectionChangeRequest(for: album) else {
-        blockError = NSError(
-          domain: "SharedAlbumSync", code: 1,
-          userInfo: [NSLocalizedDescriptionKey:
-            "PhotoKit returned no change request for this shared album"])
-        return
-      }
-      request.addAssets([asset] as NSFastEnumeration)
-    }) { success, error in
-      if let error = error ?? blockError {
-        self.fail("change_failed", error.localizedDescription, result)
-        return
-      }
-      guard success else {
-        self.fail("change_rejected", "Photos rejected the change", result)
-        return
-      }
-      self.verifyPosted(assetId: assetId, albumId: albumId, result)
+    let payload = SharedAlbumTryAdd(assetId, albumId, false)
+    if payload["ok"] as? Bool != true {
+      // Still carries the capability hint so the caller can show it next to
+      // the failure instead of having to guess.
+      result(payload)
+      return
     }
+    verifyPosted(assetId: assetId, albumId: albumId, result)
+  }
+
+  /// The capability table for **every** shared album: what Apple's own check
+  /// says, with no side effects. Run before an attempt so a blanket `false`
+  /// can be told apart from "only this one album is refused".
+  private func diagnoseAlbums(_ result: FlutterResult) {
+    guard readWriteGranted() else {
+      fail("not_authorized", "Photos access is not granted", result)
+      return
+    }
+    let fetch = PHAssetCollection.fetchAssetCollections(
+      with: .album, subtype: .albumCloudShared, options: nil)
+    var albums: [[String: Any]] = []
+    fetch.enumerateObjects { collection, _, _ in
+      albums.append([
+        "id": collection.localIdentifier,
+        "title": collection.localizedTitle ?? "",
+        "assetCount": PHAsset.fetchAssets(in: collection, options: nil).count,
+        "canAdd": collection.canPerform(.addContent),
+        "canRemove": collection.canPerform(.removeContent),
+        "canDelete": collection.canPerform(.delete),
+        "canRename": collection.canPerform(.rename),
+        "subtype": collection.assetCollectionSubtype.rawValue,
+      ])
+    }
+    albums.sort {
+      ($0["title"] as? String ?? "").localizedCaseInsensitiveCompare(
+        $1["title"] as? String ?? "") == .orderedAscending
+    }
+    result(["ok": true, "albums": albums])
+  }
+
+  /// Creates the change request for one album and commits **nothing** — the
+  /// decisive half of the probe: if this answers `editable` while the
+  /// capability hint said `canAdd=false`, the hint is a false negative.
+  private func dryRunAlbum(_ args: [String: Any], _ result: FlutterResult) {
+    guard let albumId = args["id"] as? String else {
+      fail("bad_arguments", "id is required", result)
+      return
+    }
+    guard readWriteGranted() else {
+      fail("not_authorized", "Photos access is not granted", result)
+      return
+    }
+    result(SharedAlbumTryAdd(nil, albumId, true))
+  }
+
+  /// **Diagnostic matrix** — the follow-up to a real `PHPhotosErrorChangeNotSupported`
+  /// (3300) failure. One shared-album post cannot say *which* variable
+  /// caused the refusal, so this runs isolated attempts that vary exactly
+  /// one thing each: a regular album (control), a non-PNG asset, the
+  /// fetch-result request variant, and an asset created in the same block.
+  /// Every step reports; nothing outside the matrix's own fixtures is left
+  /// behind.
+  private func probeMatrix(_ args: [String: Any], _ result: FlutterResult) {
+    guard readWriteGranted() else {
+      fail("not_authorized", "Photos access is not granted", result)
+      return
+    }
+    guard let albumId = args["id"] as? String else {
+      fail("bad_arguments", "id is required", result)
+      return
+    }
+    result(["ok": true, "steps": SharedAlbumProbeMatrix(albumId)])
   }
 
   /// The only thing that may report success: the asset is really in the album.

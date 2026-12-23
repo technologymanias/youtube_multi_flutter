@@ -869,4 +869,15 @@ class _StubPoster implements SharedAlbumPoster {
   @override
   Future<CameraMetadata> read(String assetId) async =>
       const CameraMetadata.failed('no_metadata');
+
+  @override
+  Future<List<Map<Object?, Object?>>> diagnose() async => const [];
+
+  @override
+  Future<SharedAlbumPostResult> dryRun(String albumId) async =>
+      const SharedAlbumPostResult(ok: false, code: 'unsupported', error: '');
+
+  @override
+  Future<List<Map<Object?, Object?>>> probeMatrix(String albumId) async =>
+      const [];
 }

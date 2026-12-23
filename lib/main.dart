@@ -18,6 +18,7 @@ import 'services/photos_sync_settings.dart';
 import 'services/photos_sync_store.dart';
 import 'services/photos_scanner.dart';
 import 'services/shared_album_uploader.dart';
+import 'services/shared_album_probe_runner.dart';
 import 'MultiVideoPickerUploadPage.dart';
 import 'pages/upload_queue_page.dart';
 import 'pages/photos_sync_settings_page.dart';
@@ -29,6 +30,10 @@ import 'pages/folder_strip.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Host-driven feasibility probe (`SHARED_ALBUM_PROBE=1`): runs the real
+  // shared-album post on-device and writes a report the host can copy out
+  // with `devicectl`. No-op on every normal launch.
+  await SharedAlbumProbeRunner.runAndWriteReport();
   await initializeBackgroundService();
   runApp(
     MaterialApp(

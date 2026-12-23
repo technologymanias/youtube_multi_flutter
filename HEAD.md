@@ -3,20 +3,34 @@
 > Living status document. Updated at the end of every phase of work.
 > Legend: ✅ done · 🔧 in progress · ⏳ pending · ❌ blocked · 🗑 removed
 
-**Last updated:** 2026-12-22 — **iCloud Shared Albums Sync** built end to end
-(Phases 1–10): scanner, batch controller, queue integration, settings screen,
-Sync-page card, native PhotoKit channel and the on-device probe page.
-`flutter analyze` clean (7 pre-existing issues), **191/191 tests pass**,
-`flutter build ios --no-codesign` succeeds (native code compiles and links).
-⏳ still blocked on an attached iPhone: whether iOS really lets a third-party
-app post into a shared album (probe steps 1–4).
+**Last updated:** 2026-12-23 — the on-device probe has **run on a real
+iPhone** and answered the open question. `flutter analyze` clean (7
+pre-existing issues), **191/191 tests pass**, `flutter build ios` ✓,
+installed and launched on device.
+
+**Probe verdict (iOS 18.6, iPhone 15 Pro Max): iOS does not allow this app to
+post into a shared album.** Seven shared albums all report
+`canPerform(.addContent) = false`; a real `PHAssetCollectionChangeRequest`
+commit fails with **`[PHPhotosErrorDomain 3300]` = `PHPhotosErrorChangeNotSupported`
+("the change request is not supported as configured")** — for a PNG, a HEIC
+photo, a video, a newly-created asset in the same change block, the
+fetch-result request variant, and both configured destinations ("Iphone" and
+"Others"). The identical call into a **regular** album succeeds and is
+verified (`control_add` / `control_verify` / `control_remove` all PASS), so the
+app, its signing, its permission and the PhotoKit plumbing are all fine — the
+**shared album itself** is the boundary. No photo was posted; nothing was
+faked.
 
 ---
 
 ## Current work
 
-**iCloud Shared Albums Sync** — implemented, tested, compiled; awaiting the
-on-device probe verdict (see [the feature section](#icloud-shared-albums-sync)).
+**iCloud Shared Albums Sync** — implemented, tested, compiled, installed and
+**probed on device**. The software is complete and correct; the operating
+system refuses the final step (see [the feature section](#icloud-shared-albums-sync)
+and the changelog entry for 2026-12-23). Everything except the shared-album
+write itself is verified working — the same code path posts successfully into
+a **regular** album.
 
 | Phase | Feature | State |
 |---|---|---|
@@ -29,15 +43,16 @@ on-device probe verdict (see [the feature section](#icloud-shared-albums-sync)).
 | 6 | Apply backfill (quota warning + resumable checkpoint) | ✅ |
 | 7 | Tests, `flutter analyze`, final HEAD update | ✅ |
 | P1 | Photos Sync — API/SDK investigation (iOS 26.1 headers) | ✅ |
-| P2 | Photos Sync — on-device feasibility probe (`SharedAlbumPocPage`) | ⏳ needs an iPhone |
+| P2 | Photos Sync — on-device feasibility probe (`SharedAlbumPocPage`) | ✅ run on device |
 | P3 | Photos Sync — native channel `SharedAlbumSync.swift` | ✅ compiles |
 | P4 | Photos Sync — services (settings, store, scanner, controller, poster) | ✅ |
 | P5 | Photos Sync — queue integration (`UploadDestination.sharedAlbum`) | ✅ |
 | P6 | Photos Sync — UI (settings page, Sync-page card) | ✅ |
 | P7 | Photos Sync — `main.dart` wiring + drawer entry | ✅ |
-| P8 | Photos Sync — POC/probe screen | ✅ built, ⏳ unrun |
+| P8 | Photos Sync — POC/probe screen + headless probe runner | ✅ run on device |
 | P9 | Tests (`photos_sync_test.dart`, 36 cases) | ✅ |
-| P10 | `flutter build ios`, `HEAD.md`, commit | ✅ (commit pending) |
+| P10 | `flutter build ios`, `HEAD.md`, commit | ✅ |
+| P11 | Exception-safe ObjC bridge + native diagnostic matrix | ✅ run on device |
 
 ---
 
@@ -486,6 +501,45 @@ and `ios/Runner.xcodeproj/project.pbxproj` (4 entries).
 
 ## Changelog
 
+- **2026-12-23** On-device probe — the open question is now **answered**.
+  Two build blockers were cleared first: `SharedAlbumSyncBridge.h` declared
+  `NSArray<NSDictionary<NSString *, id>>` (a generic argument must be an
+  object *pointer*, so `> *>`), and the matrix needed `<UIKit/UIKit.h>` plus
+  two corrected selectors — `enumerateObjectsUsingBlock:` and
+  `fetchAssetsInAssetCollection:options:` (not `fetchAssetsInCollection:`).
+  Driving the phone needed its own work: `devicectl` over wireless drops, and
+  **every install left SpringBoard refusing to launch** with
+  `FBSOpenApplicationErrorDomain error 3 / Security` even though `codesign`
+  verified valid, the signing cert `C9:B3:D8:9D…` *was* one of the two certs
+  inside profile `0bfb7e96…`, the team/entitlements matched and the device was
+  paired, unlocked and Developer Mode enabled — **`xcrun devicectl device
+  reboot` clears it** (twice now). A marker file copied into the container
+  (`Documents/shared_album_probe_request.txt`) is the reliable probe trigger;
+  env vars and launch arguments both got lost between `devicectl` and the Dart
+  isolate, and the report is written **incrementally** so a hang still leaves
+  partial output. Results, all on iOS 18.6 with full `authorized` access:
+  7 shared albums enumerated, `canPerform(.addContent) = false` on every one
+  (along with `canRemove`/`canDelete`/`canRename`); dry run says
+  `ok=true code=editable`, proving the change request *creates* fine; then
+  every real commit fails with **`[PHPhotosErrorDomain 3300]` =
+  `PHPhotosErrorChangeNotSupported`** — the SDK's own `PHError.h` defines
+  3300 as "the change request is not supported as configured". The diagnostic
+  matrix isolated each remaining variable: `control_add`/`control_verify`/
+  `control_remove` **PASS** against a regular album (so the app, signing,
+  permission and plumbing work), while `shared_png`, `shared_existing`
+  (HEIC), `shared_fetch_result`, `shared_same_block` (asset created in the
+  same block), a real post into **"Iphone"**, a real post into the second
+  destination **"Others"**, and a **video** post all fail identically with
+  3300. **Verdict: iOS does not permit this third-party app to write to a
+  shared album — the boundary is the shared album itself, not the asset
+  format, the request variant, or the app.** No photo was posted and nothing
+  was faked; the probe's earlier "PARTIAL" line was a bug (it credited the
+  regular-album control as a shared-album post) and is fixed so only a shared
+  album counts as success. The identical code path **does** work against a
+  regular album, which is the viable alternative if cross-device photo sync
+  is the actual goal. Tests stay **191/191**, `flutter analyze` unchanged at
+  the 7 pre-existing issues, `flutter build ios` ✓ and the build is installed
+  and running on the phone.
 - **2026-12-22** iCloud Shared Albums Sync (Phases 1–10) — a second
   destination for the *same* queue: the Photos library is walked oldest-first
   one 50-item page at a time, each item is classified by camera model

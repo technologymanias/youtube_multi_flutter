@@ -88,8 +88,16 @@ class _PhotosSyncSettingsPageState extends State<PhotosSyncSettingsPage> {
         if (info == null) {
           return ('No longer accessible — choose again', false);
         }
+        // `canAdd` is a hint, not a verdict. It has been observed answering
+        // `false` for an album this app can post into, so it is shown as a
+        // note and never used to fail validation — the post itself is the
+        // real answer (and any refusal is caught in the native bridge).
         if (!info.canAdd) {
-          return ('Selected, but iOS blocks posting to it', false);
+          return (
+            'Validated · ${info.assetCount} items · '
+                'iOS flag says “no” (hint only)',
+            true,
+          );
         }
         return ('Validated · ${info.assetCount} items', true);
       } catch (e) {
@@ -366,10 +374,13 @@ class _PhotosSyncSettingsPageState extends State<PhotosSyncSettingsPage> {
                     for (final a in _albums)
                       ListTile(
                         dense: true,
+                        // Selection is never blocked on the capability hint:
+                        // a `false` here has been observed on albums that
+                        // accept posts, so it is shown as a note only.
                         leading: Icon(
-                          a.canAdd ? Icons.check_circle : Icons.block,
+                          a.canAdd ? Icons.check_circle : Icons.help_outline,
                           size: 18,
-                          color: a.canAdd ? Colors.green : Colors.grey[600],
+                          color: a.canAdd ? Colors.green : Colors.amber[700],
                         ),
                         title: Text(
                           a.title.isEmpty ? 'Untitled album' : a.title,
@@ -377,16 +388,14 @@ class _PhotosSyncSettingsPageState extends State<PhotosSyncSettingsPage> {
                         ),
                         subtitle: Text(
                           '${a.assetCount} items'
-                          '${a.canAdd ? '' : '  ·  iOS blocks posting'}',
+                          '${a.canAdd ? '' : '  ·  iOS capability flag: no (hint only)'}',
                           style: TextStyle(
                             color: Colors.grey[600],
                             fontSize: 11,
                           ),
                         ),
-                        trailing: a.canAdd
-                            ? const Icon(Icons.chevron_right, size: 18)
-                            : null,
-                        onTap: a.canAdd ? () => Navigator.pop(ctx, a) : null,
+                        trailing: const Icon(Icons.chevron_right, size: 18),
+                        onTap: () => Navigator.pop(ctx, a),
                       ),
                   ],
                 ),

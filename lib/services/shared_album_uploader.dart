@@ -118,6 +118,27 @@ abstract class SharedAlbumPoster implements CameraMetadataReader {
     required String assetId,
     required String albumId,
   });
+
+  /// **Probe only.** The capability table (`canAdd`/`canRemove`/…) for every
+  /// shared album, no side effects. Concrete default returns an empty list
+  /// so test doubles need not implement it; the production adapter overrides
+  /// it with the real native call.
+  Future<List<Map<Object?, Object?>>> diagnose() async => const [];
+
+  /// **Probe only.** Creates the change request for [albumId] and commits
+  /// nothing — answers "would this album accept a post?" without touching
+  /// it. Default reports `unsupported`; overridden by the production
+  /// adapter.
+  Future<SharedAlbumPostResult> dryRun(String albumId) async =>
+      const SharedAlbumPostResult(ok: false, code: 'unsupported', error: '');
+
+  /// **Probe only.** Isolated change attempts against [albumId] that vary
+  /// one variable each (control album, non-PNG asset, request variant,
+  /// same-block creation), used to locate the exact boundary behind a
+  /// `PHPhotosErrorChangeNotSupported` (3300) refusal. Default returns an
+  /// empty list; overridden by the production adapter.
+  Future<List<Map<Object?, Object?>>> probeMatrix(String albumId) async =>
+      const [];
 }
 
 /// Camera make/model for one asset. `photo_manager` exposes no EXIF at all,
@@ -224,5 +245,29 @@ class PhotoKitSharedAlbumPoster
   Future<CameraMetadata> read(String assetId) async {
     final map = await _invoke('cameraInfo', {'assetId': assetId});
     return CameraMetadata.fromMap(map);
+  }
+
+  @override
+  Future<List<Map<Object?, Object?>>> diagnose() async {
+    final map = await _invoke('diagnose');
+    if (map['ok'] != true) return const [];
+    final raw = map['albums'];
+    if (raw is! List) return const [];
+    return [for (final item in raw) if (item is Map) item];
+  }
+
+  @override
+  Future<SharedAlbumPostResult> dryRun(String albumId) async {
+    final map = await _invoke('dryRunAlbum', {'id': albumId});
+    return SharedAlbumPostResult.fromMap(map);
+  }
+
+  @override
+  Future<List<Map<Object?, Object?>>> probeMatrix(String albumId) async {
+    final map = await _invoke('probeMatrix', {'id': albumId});
+    if (map['ok'] != true) return const [];
+    final raw = map['steps'];
+    if (raw is! List) return const [];
+    return [for (final item in raw) if (item is Map) item];
   }
 }

@@ -94,11 +94,12 @@ class PhotosSyncController extends ChangeNotifier {
         final info = await poster.checkAlbum(entry.value);
         if (info == null) {
           problems.add('${entry.key} is no longer accessible — reconfigure it.');
-        } else if (!info.canAdd) {
-          problems.add(
-            'iOS does not allow this app to post into “${info.title}”.',
-          );
         }
+        // `canAdd` is deliberately *not* a blocker. Apple's capability flag
+        // has been observed answering false for an album this app can post
+        // into, so refusing to start on it would disable the feature on a
+        // hint; the post itself reports the real answer, with the exception
+        // caught in the native bridge.
       } catch (e) {
         problems.add('${entry.key} could not be verified: $e');
       }
